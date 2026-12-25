@@ -3,6 +3,9 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate, private" />
+  <meta http-equiv="Pragma" content="no-cache" />
+  <meta http-equiv="Expires" content="0" />
   <meta name="robots" content="noindex, nofollow, noarchive, nosnippet, noimageindex" />
   <meta name="googlebot" content="noindex, nofollow, noarchive, nosnippet, noimageindex" />
   <meta name="bingbot" content="noindex, nofollow, noarchive" />
@@ -19,8 +22,13 @@
   <link rel="stylesheet" href="./css/app.css" />
 </head>
 <body>
+  <noscript>
+    <div style="padding:24px;background:#1E2A27;color:#EEEBE4;font-family:sans-serif;text-align:center;">
+      JavaScript is required to run WB School AI Manager. Please enable JavaScript and reload.
+    </div>
+  </noscript>
   <!-- SCREEN 1: LOADING / WAKE STATUS / SETUP WIZARD / LOGIN -->
-  <div id="auth-screen" class="auth-screen"></div>
+  <main id="auth-screen" class="auth-screen"></main>
 
   <!-- SCREEN 2: AUTHENTICATED LOAM o03 WORKSPACE -->
   <div id="app-shell" class="app-shell" hidden>

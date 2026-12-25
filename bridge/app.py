@@ -3,15 +3,14 @@
 #   1. Tracks Colab T4 Brain live wake-up status, % awakened & ETA
 #   2. Proxies authenticated school requests to Colab's private tunnel
 #      so Colab's tunnel URL is never exposed and every request is guarded
-#   3. Provides optional Free Gemini Flash / Groq AI fallback when Colab sleeps
-#   4. Enforces strict security headers, noindex, CORS, rate limiting
+#   3. Enforces strict security headers, noindex, CORS, rate limiting
 
 import hmac
-import json
+import html
 import os
 import time
 import collections
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict
 
 import httpx
 from fastapi import FastAPI, Request, Response, HTTPException
@@ -28,11 +27,6 @@ ALLOWED_ORIGINS_RAW = os.getenv(
 )
 ALLOWED_ORIGINS = [o.strip().rstrip("/") for o in ALLOWED_ORIGINS_RAW.split(",") if o.strip()]
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
-
 COLAB_STALE_SECONDS = int(os.getenv("COLAB_STALE_SECONDS", "95"))
 MAX_PROXY_BODY_BYTES = 12 * 1024 * 1024  # 12 MB max upload (photos / CSV)
 
@@ -44,7 +38,7 @@ brain_state: Dict[str, Any] = {
     "stage": "Colab Brain is offline. Click Run All in Colab to wake it.",
     "progress_pct": 0,
     "eta_seconds": None,
-    "model_name": "qwen2.5:7b",
+    "model_name": "gemini-2.5-flash",
     "drive_connected": False,
     "tunnel_url": "",             # Kept server-side ONLY (never returned to browser!)
     "last_ping_ts": 0.0,
@@ -55,6 +49,11 @@ _rate_buckets: Dict[str, collections.deque] = collections.defaultdict(collection
 
 def _check_rate_limit(key: str, max_hits: int, window_sec: int) -> None:
     now = time.time()
+    # Prune stale IP buckets periodically so memory stays bounded on free tier
+    if len(_rate_buckets) > 500:
+        stale_keys = [k for k, dq in _rate_buckets.items() if not dq or now - dq[-1] > 300]
+        for k in stale_keys:
+            _rate_buckets.pop(k, None)
     q = _rate_buckets[key]
     while q and now - q[0] > window_sec:
         q.popleft()
@@ -98,10 +97,6 @@ def _effective_status() -> Dict[str, Any]:
         "drive_connected": bool(brain_state["drive_connected"]) and not is_stale,
         "colab_reachable": tunnel_ok,
         "last_seen_seconds_ago": age,
-        "available_cloud_engines": {
-            "gemini": bool(GEMINI_API_KEY),
-            "groq": bool(GROQ_API_KEY),
-        },
         "server_configured": bool(BRIDGE_SECRET),
     }
 
@@ -120,7 +115,7 @@ app.add_middleware(
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Bridge-Secret", "X-AI-Engine"],
+    allow_headers=["Authorization", "Content-Type", "X-Bridge-Secret", "X-AI-Engine", "Cache-Control", "Pragma"],
 )
 
 @app.exception_handler(Exception)
@@ -136,7 +131,9 @@ async def security_headers_middleware(request: Request, call_next):
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
-    response.headers["Cache-Control"] = "no-store"
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Expires"] = "0"
     return response
 
 # ==============================================================================
@@ -152,7 +149,7 @@ async def robots_txt():
         "User-agent: CCBot\nDisallow: /\n"
     )
 
-@app.get("/", response_class=HTMLResponse)
+@app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
 async def index():
     st = _effective_status()
     dot_color = "#D4E07D" if st["status"] == "ready" else ("#DD7339" if st["status"] == "waking" else "#545F5C")
@@ -178,7 +175,7 @@ async def index():
   <div class="card">
     <div class="pill"><span class="dot"></span>{st['status']} · {st['progress_pct']}%</div>
     <h1>WB School AI Bridge</h1>
-    <p>{st['stage']}</p>
+    <p>{html.escape(str(st['stage']))}</p>
   </div>
 </body>
 </html>"""
@@ -203,11 +200,16 @@ async def bridge_heartbeat(request: Request):
     if not _verify_bridge_secret(supplied):
         raise HTTPException(status_code=401, detail="Invalid bridge secret.")
 
-    body = await request.json()
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("JSON object required")
+        pct = max(0, min(100, int(body.get("progress_pct", 0))))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid heartbeat payload.")
     status = str(body.get("status", "waking")).strip().lower()
     if status not in ("offline", "waking", "ready"):
         status = "waking"
-    pct = max(0, min(100, int(body.get("progress_pct", 0))))
     eta = body.get("eta_seconds")
     eta_val = max(0, int(eta)) if isinstance(eta, (int, float)) else None
     tunnel = str(body.get("tunnel_url", "")).strip().rstrip("/")
@@ -231,94 +233,7 @@ async def bridge_heartbeat(request: Request):
     return {"ok": True, "recorded_status": status, "progress_pct": pct}
 
 # ==============================================================================
-# OPTIONAL FREE CLOUD AI FALLBACK (Gemini Flash / Groq)
-# Used ONLY for general bilingual drafting/Q&A when Colab is sleeping.
-# Strictly refuses to hallucinate school DB records when Colab is offline.
-# ==============================================================================
-CLOUD_SYSTEM_PROMPT = (
-    "You are the WB School AI Assistant (West Bengal — WBBSE / WBCHSE). "
-    "The live Google Drive database (Colab Brain) is currently OFFLINE. "
-    "You may help draft school notices (English or Bengali), lesson plans, exam questions, "
-    "meeting agendas, and general WBBSE guidance. "
-    "STRICT RULE: Never invent or guess specific student marks, attendance percentages, "
-    "routines, teacher lists, or MDM logs — tell the user to wake the Colab Brain to access live school data."
-)
-
-async def _call_gemini_fallback(message: str, history: List[Dict[str, str]]) -> str:
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
-    contents = []
-    for h in history[-6:]:
-        role = "user" if h.get("role") == "user" else "model"
-        txt = str(h.get("content", "")).strip()
-        if txt:
-            contents.append({"role": role, "parts": [{"text": txt}]})
-    contents.append({"role": "user", "parts": [{"text": message}]})
-    payload = {
-        "system_instruction": {"parts": [{"text": CLOUD_SYSTEM_PROMPT}]},
-        "contents": contents,
-        "generationConfig": {"temperature": 0.2},
-    }
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        r = await client.post(url, json=payload)
-        if r.status_code != 200:
-            raise HTTPException(status_code=502, detail=f"Gemini API error ({r.status_code}).")
-        data = r.json()
-        try:
-            return data["candidates"][0]["content"]["parts"][0]["text"]
-        except Exception:
-            raise HTTPException(status_code=502, detail="Unexpected response from Gemini API.")
-
-async def _call_groq_fallback(message: str, history: List[Dict[str, str]]) -> str:
-    url = "https://api.groq.com/openai/v1/chat/completions"
-    messages = [{"role": "system", "content": CLOUD_SYSTEM_PROMPT}]
-    for h in history[-6:]:
-        role = h.get("role")
-        if role in ("user", "assistant") and h.get("content"):
-            messages.append({"role": role, "content": str(h["content"])})
-    messages.append({"role": "user", "content": message})
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        r = await client.post(
-            url,
-            headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
-            json={"model": GROQ_MODEL, "messages": messages, "temperature": 0.2},
-        )
-        if r.status_code != 200:
-            raise HTTPException(status_code=502, detail=f"Groq API error ({r.status_code}).")
-        data = r.json()
-        return data["choices"][0]["message"]["content"]
-
-@app.post("/api/cloud/chat")
-async def cloud_chat(request: Request):
-    _check_rate_limit(f"cloudchat:{_client_ip(request)}", max_hits=20, window_sec=60)
-    body = await request.json()
-    engine = str(body.get("engine", "gemini")).strip().lower()
-    message = str(body.get("message", "")).strip()
-    history = body.get("history") or []
-    if not message:
-        raise HTTPException(status_code=400, detail="Message cannot be empty.")
-
-    if engine == "gemini":
-        if not GEMINI_API_KEY:
-            raise HTTPException(status_code=503, detail="Gemini API key is not configured on Render.")
-        reply = await _call_gemini_fallback(message, history)
-    elif engine == "groq":
-        if not GROQ_API_KEY:
-            raise HTTPException(status_code=503, detail="Groq API key is not configured on Render.")
-        reply = await _call_groq_fallback(message, history)
-    else:
-        raise HTTPException(status_code=400, detail="Unsupported cloud engine. Use 'gemini' or 'groq'.")
-
-    return {
-        "status": "ok",
-        "engine": engine,
-        "reply": reply,
-        "note": "Cloud drafting mode (Colab Google Drive database is offline).",
-        "tool_trace": [],
-        "generated_files": [],
-    }
-
-# ==============================================================================
-# AUTHENTICATED PROXY TO COLAB T4 BRAIN
+# AUTHENTICATED PROXY TO COLAB BRAIN
 # ==============================================================================
 @app.api_route("/api/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
 async def proxy_to_colab(path: str, request: Request):
@@ -354,7 +269,7 @@ async def proxy_to_colab(path: str, request: Request):
         "X-Bridge-Secret": BRIDGE_SECRET,
         "X-Forwarded-For-Client": ip,
     }
-    for hname in ("authorization", "content-type", "accept", "x-ai-engine"):
+    for hname in ("authorization", "content-type", "accept", "x-ai-engine", "user-agent"):
         val = request.headers.get(hname)
         if val:
             fwd_headers[hname] = val

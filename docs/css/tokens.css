@@ -21,10 +21,10 @@
 
   /* Derived opacity-only ink tones (no grey hexes introduced) */
   --bone-soft: rgba(224, 224, 214, 0.74);
-  --bone-faint: rgba(224, 224, 214, 0.48);
+  --bone-faint: rgba(224, 224, 214, 0.68);
   --bone-stroke: rgba(224, 224, 214, 0.34);
-  --soil-soft: rgba(30, 42, 39, 0.72);
-  --soil-faint: rgba(30, 42, 39, 0.48);
+  --soil-soft: rgba(30, 42, 39, 0.74);
+  --soil-faint: rgba(30, 42, 39, 0.68);
   --soil-stroke: rgba(30, 42, 39, 0.24);
   --scrim: rgba(0, 0, 0, 0.56);
 
