@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: wb-school-bridge
+    runtime: python
+    plan: free
+    rootDir: bridge
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: BRIDGE_SECRET
+        sync: false
+      - key: ALLOWED_ORIGINS
+        value: https://ayushsomsadya-beep.github.io
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false

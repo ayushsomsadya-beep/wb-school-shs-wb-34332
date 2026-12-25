@@ -1,0 +1,13 @@
+# Never commit secrets, databases, uploaded photos, generated PDFs, or temp files
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+.jwt_secret
+WB_School_AI/
+*.pdf
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
