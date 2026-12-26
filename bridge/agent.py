@@ -34,7 +34,7 @@ from school_tools import (
 )
 
 PROVIDER_DEFAULTS = {
-    "gemini":     ("https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-2.5-flash", "GEMINI_API_KEY"),
+    "gemini":     ("https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-3.5-flash-lite", "GEMINI_API_KEY"),
     "groq":       ("https://api.groq.com/openai/v1", "llama-3.3-70b-versatile", "GROQ_API_KEY"),
     "openrouter": ("https://openrouter.ai/api/v1", "google/gemini-2.5-flash", "OPENROUTER_API_KEY"),
     "custom":     ("", "", "AI_API_KEY"),
@@ -70,7 +70,7 @@ def get_ai_client() -> Optional[Any]:
     if not (AI_API_KEY and AI_BASE_URL and MODEL_NAME):
         return None
     from openai import OpenAI
-    ai_client = OpenAI(base_url=AI_BASE_URL, api_key=AI_API_KEY, timeout=45.0)
+    ai_client = OpenAI(base_url=AI_BASE_URL, api_key=AI_API_KEY, timeout=25.0, max_retries=0)
     return ai_client
 
 # ==============================================================================
@@ -522,9 +522,9 @@ def _candidate_fallback_models(client: Any, failed_model: str, tried: set) -> Li
         bad_tokens = ("embed", "imagen", "veo", "tts", "audio", "whisper", "vision", "aqa", "learnlm", "robotics", "computer-use", "image", "exp", "001")
         id_set = [i for i in ids if i != failed_model and i not in tried]
         print(f"[AI] Model '{failed_model}' failed; live models sample={ids[:20]}", flush=True)
-        # Prioritize newest flash aliases first (3.x -> flash-latest -> 2.5 -> 2.0)
+        # Prioritize Google's fast active Flash-Lite / Flash replacements (avoid deprecated 2.5 & slow aliases)
         ranked: List[str] = []
-        for pref in ("gemini-flash-latest", "gemini-3-flash-preview", "gemini-3-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"):
+        for pref in ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-flash-lite-latest", "gemini-3-flash-preview", "gemini-flash-latest", "gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"):
             if pref in id_set and pref not in ranked:
                 ranked.append(pref)
         for i in sorted(id_set, reverse=True):
