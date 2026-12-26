@@ -552,6 +552,7 @@ def _chat_completion_with_model_fallback(client: Any, messages: List[Dict[str, A
         ename = type(exc).__name__
         emsg = str(exc)
         if ename != "NotFoundError" and "404" not in emsg and "not found" not in emsg.lower():
+            print(f"[AI] {ename} for model='{MODEL_NAME}': {emsg[:300]} body={getattr(exc, 'body', '')}", flush=True)
             raise
         print(f"[AI] {ename} for model='{MODEL_NAME}': {emsg[:240]} body={getattr(exc, 'body', '')}", flush=True)
         last_exc = exc
@@ -620,21 +621,32 @@ def run_agent(
                 final_text = "Done. Please check the tool output above or the Generated PDFs tab."
             return final_text, tool_trace, list(dict.fromkeys(generated_files))
 
-        # Append assistant message containing tool calls (None content for strict Gemini/OpenRouter compatibility)
+        # Append assistant message containing tool calls (preserve Gemini 3.x extra_content/thought_signature!)
+        serialized_calls = []
+        for idx_tc, tc in enumerate(tool_calls):
+            tc_entry: Dict[str, Any] = {
+                "id": (tc.id or f"call_{step}_{idx_tc}"),
+                "type": "function",
+                "function": {
+                    "name": tc.function.name,
+                    "arguments": tc.function.arguments if isinstance(tc.function.arguments, str) else json.dumps(tc.function.arguments),
+                },
+            }
+            extra = getattr(tc, "extra_content", None)
+            if extra is None and isinstance(getattr(tc, "model_extra", None), dict):
+                extra = tc.model_extra.get("extra_content")
+            if extra is None and hasattr(tc, "model_dump"):
+                try:
+                    extra = tc.model_dump().get("extra_content")
+                except Exception:
+                    extra = None
+            if extra is not None:
+                tc_entry["extra_content"] = extra
+            serialized_calls.append(tc_entry)
         messages.append({
             "role": "assistant",
             "content": msg.content if msg.content else None,
-            "tool_calls": [
-                {
-                    "id": (tc.id or f"call_{step}_{idx_tc}"),
-                    "type": "function",
-                    "function": {
-                        "name": tc.function.name,
-                        "arguments": tc.function.arguments if isinstance(tc.function.arguments, str) else json.dumps(tc.function.arguments),
-                    },
-                }
-                for idx_tc, tc in enumerate(tool_calls)
-            ],
+            "tool_calls": serialized_calls,
         })
 
         for idx_tc, tc in enumerate(tool_calls):
