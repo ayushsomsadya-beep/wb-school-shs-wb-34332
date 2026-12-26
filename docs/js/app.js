@@ -81,6 +81,7 @@
     inspectorData: null,
     stats: { teachers: 0, photos: 0, classes: 0, students: 0, routines: 0, exams: 0, pdfs: 0 },
     chatMessages: [],
+    lastLoadedAt: 0,
     pendingApprovals: [],
     toolTrace: [],
     sessionPdfs: [],
@@ -521,7 +522,7 @@
           <span class="mono" style="font-size:12px;color:var(--bone-soft);">${esc(b.model_name || 'AI ready')}</span>
         </div>
         <div class="wake-track" role="progressbar" aria-label="Server status" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${b.progress_pct}"><div class="wake-fill" style="transform:scaleX(${scale})"></div></div>
-        <div style="font-size:12.5px;color:var(--bone-soft);">${esc(state.authMode === 'register' && b.colab_reachable ? 'Server ready — complete Step 1 and Step 2 below to register your school.' : (b.stage || ''))}</div>
+        <div style="font-size:12.5px;color:var(--bone-soft);">${esc(state.user ? 'Connected to your school Google Drive workspace.' : (state.authMode === 'register' && b.colab_reachable ? 'Server ready — complete Step 1 and Step 2 below to register your school.' : (b.stage || '')))}</div>
       </div>`;
   }
 
@@ -623,8 +624,9 @@
     render();
   }
 
-  async function loadWorkspaceData() {
+  async function loadWorkspaceData(force = true) {
     if (!state.token || !state.brain.colab_reachable) return;
+    if (!force && state.lastLoadedAt && (Date.now() - state.lastLoadedAt) < 30000) return;
     try {
       if (isInspector()) {
         const [insp, sessRes] = await Promise.all([api('/api/inspector/overview'), api('/api/sessions')]);
@@ -638,6 +640,7 @@
         if (!['inspector', 'diary', 'mdmphotos', 'pdfs', 'sessions'].includes(state.activeView)) {
           state.activeView = 'inspector';
         }
+        state.lastLoadedAt = Date.now();
         return;
       }
       const [ov, pRes, tRes, cRes, sRes, pdfRes, dRes, mRes] = await Promise.all([
@@ -677,6 +680,7 @@
         const uRes = await api('/api/users');
         state.users = uRes.users || [];
       }
+      state.lastLoadedAt = Date.now();
     } catch (e) {
       if (e.status === 401) {
         clearSessionState();
@@ -1037,7 +1041,7 @@
       b.onclick = async () => {
         state.activeView = b.dataset.nav;
         document.getElementById('app-shell').classList.remove('is-mobile-open');
-        await loadWorkspaceData();
+        await loadWorkspaceData(false);
         if (state.activeView === 'operations' && state.routineClassId) await loadRoutineGrid(state.routineClassId);
         render();
       };
@@ -1672,7 +1676,7 @@
                     <td class="mono" style="font-size:12px;">${esc(s.banglar_shiksha_id || '—')}</td>
                     <td class="mono" style="font-size:12px;">${s.guardian_phone ? esc(s.guardian_phone) : '<span style="opacity:0.45;">Hidden</span>'}</td>
                     <td>
-                      <select class="select" style="height:32px;font-size:12px;width:auto;" data-promo="${s.id}" ${canDecide ? '' : 'disabled'}>
+                      <select id="promo-${s.id}" name="promo_${s.id}" aria-label="Promotion decision for ${esc(s.name)}" class="select" style="height:32px;font-size:12px;width:auto;" data-promo="${s.id}" ${canDecide ? '' : 'disabled'}>
                         ${['Pending', 'Promote', 'Retain', 'Passed Out'].map((d) => `<option value="${d}" ${s.promotion_decision === d ? 'selected' : ''}>${d}</option>`).join('')}
                       </select>
                     </td>
@@ -1872,9 +1876,14 @@
   function renderDiaryStaff(main) {
     const canPost = !isInspector();
     const list = state.diaryEntries.filter((e) => !state.diaryFilterClass || String(e.class_id) === String(state.diaryFilterClass));
-    const filterClasses = state.classes.length
-      ? state.classes.map((c) => ({ id: c.id, label: `${c.class_name}-${c.section}` }))
-      : Array.from(new Map(state.diaryEntries.map((e) => [String(e.class_id), `${e.class_name}-${e.section}`])).entries()).map(([id, label]) => ({ id, label }));
+    const classMap = new Map();
+    state.classes.forEach((c) => classMap.set(String(c.id), `${c.class_name}-${c.section}`));
+    state.diaryEntries.forEach((e) => {
+      if (e.class_id != null && !classMap.has(String(e.class_id))) {
+        classMap.set(String(e.class_id), `${e.class_name}-${e.section}`);
+      }
+    });
+    const filterClasses = Array.from(classMap.entries()).map(([id, label]) => ({ id, label }));
     main.innerHTML = `
       <div class="stack-md">
         ${canPost ? `

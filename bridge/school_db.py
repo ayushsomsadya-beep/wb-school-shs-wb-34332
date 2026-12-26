@@ -274,7 +274,8 @@ CREATE TABLE IF NOT EXISTS pdf_records (
     class_id INTEGER,
     student_id INTEGER,
     created_by INTEGER,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    title TEXT DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(timestamp DESC);

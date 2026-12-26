@@ -509,6 +509,70 @@ def execute_tool(tool_name: str, raw_args: Any) -> Tuple[dict, List[str]]:
 
     return output, produced_files
 
+def _resolve_fallback_model(client: Any, failed_model: str) -> Optional[str]:
+    """Query OpenAI-compatible /models once on NotFoundError to pick an active Flash/chat model."""
+    global MODEL_NAME
+    try:
+        listed = client.models.list()
+        ids = []
+        for m in getattr(listed, "data", None) or []:
+            mid = str(getattr(m, "id", "") or "").strip()
+            if not mid:
+                continue
+            ids.append(mid.split("/", 1)[1] if mid.startswith("models/") else mid)
+        bad_tokens = ("embed", "imagen", "veo", "tts", "audio", "whisper", "vision", "aqa", "learnlm", "robotics", "computer-use", "image")
+        preferred = [
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-flash-latest",
+            "gemini-2.0-flash",
+            "gemini-2.0-flash-lite",
+            "gemini-1.5-flash",
+        ]
+        id_set = {i for i in ids if i != failed_model}
+        for p in preferred:
+            if p in id_set:
+                MODEL_NAME = p
+                print(f"[AI] Model '{failed_model}' not found; switched to '{p}'.", flush=True)
+                return p
+        for i in sorted(id_set, reverse=True):
+            low = i.lower()
+            if "flash" in low and not any(t in low for t in bad_tokens):
+                MODEL_NAME = i
+                print(f"[AI] Model '{failed_model}' not found; switched to '{i}'.", flush=True)
+                return i
+        print(f"[AI] Model '{failed_model}' not found; available sample={ids[:12]}", flush=True)
+    except Exception as list_exc:
+        print(f"[AI] Could not list models after NotFoundError: {type(list_exc).__name__}: {list_exc}", flush=True)
+    return None
+
+
+def _chat_completion_with_model_fallback(client: Any, messages: List[Dict[str, Any]], temperature: float):
+    try:
+        return client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=messages,
+            tools=TOOLS,
+            tool_choice="auto",
+            temperature=temperature,
+        )
+    except Exception as exc:
+        ename = type(exc).__name__
+        emsg = str(exc)
+        if ename == "NotFoundError" or "404" in emsg or "not found" in emsg.lower():
+            print(f"[AI] {ename} for model='{MODEL_NAME}': {emsg[:240]}", flush=True)
+            alt = _resolve_fallback_model(client, MODEL_NAME)
+            if alt:
+                return client.chat.completions.create(
+                    model=alt,
+                    messages=messages,
+                    tools=TOOLS,
+                    tool_choice="auto",
+                    temperature=temperature,
+                )
+        raise
+
+
 def run_agent(
     user_message: str,
     conversation_messages: List[Dict[str, Any]] = None,
@@ -542,13 +606,7 @@ def run_agent(
         client = get_ai_client()
         if client is None:
             return 'AI chat is unavailable because no GEMINI_API_KEY / GROQ_API_KEY / OPENROUTER_API_KEY is set on Render.', [], []
-        response = client.chat.completions.create(
-            model=MODEL_NAME,
-            messages=messages,
-            tools=TOOLS,
-            tool_choice="auto",
-            temperature=temperature,
-        )
+        response = _chat_completion_with_model_fallback(client, messages, temperature)
         msg = response.choices[0].message
         tool_calls = getattr(msg, "tool_calls", None)
 

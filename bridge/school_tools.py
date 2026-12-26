@@ -560,107 +560,110 @@ def generate_master_routine(
         }
 
     # ------------------------------------------------------------------
-    # BUILD OR-TOOLS CP-SAT MODEL
+    # FAST STAGE 1: Assign 1 consistent eligible teacher per (class, subject)
+    # Reduces variables ~10x so Render Free single-CPU solves in <1 second!
     # ------------------------------------------------------------------
     from ortools.sat.python import cp_model
-    model = cp_model.CpModel()
-    x: Dict[Tuple[int, str, int, str, int], cp_model.IntVar] = {}
-    uses: Dict[Tuple[int, str, int], cp_model.IntVar] = {}
-
-    for cid, cinfo in resolved_classes.items():
-        for subj, req_count in cinfo["subjects"].items():
-            elig_tids = teachers_by_subject[subj.lower()]
-            for tid in elig_tids:
-                uvar = model.NewBoolVar(f"use_c{cid}_{subj}_t{tid}")
-                uses[(cid, subj, tid)] = uvar
-                slot_vars = []
-                for d, p in all_slots:
-                    var = model.NewBoolVar(f"x_c{cid}_{d}_p{p}_{subj}_t{tid}")
-                    x[(cid, d, p, subj, tid)] = var
-                    slot_vars.append(var)
-                    model.Add(var <= uvar)
-                model.Add(sum(slot_vars) <= req_count * uvar)
-
-    # Constraint 1: Exact weekly periods per (class, subject)
-    for cid, cinfo in resolved_classes.items():
-        for subj, req_count in cinfo["subjects"].items():
-            elig_tids = teachers_by_subject[subj.lower()]
-            model.Add(
-                sum(x[(cid, d, p, subj, tid)] for d, p in all_slots for tid in elig_tids) == req_count
-            )
-
-    # Constraint 2: Zero class clash
-    for cid, cinfo in resolved_classes.items():
-        for d, p in all_slots:
-            model.Add(
-                sum(
-                    x[(cid, d, p, subj, tid)]
+    def _solve_with_fixed_teachers(fixed_map: Optional[Dict[Tuple[int, str], int]], time_limit: float):
+        m = cp_model.CpModel()
+        xv: Dict[Tuple[int, str, int, str, int], cp_model.IntVar] = {}
+        uv: Dict[Tuple[int, str, int], cp_model.IntVar] = {}
+        for cid, cinfo in resolved_classes.items():
+            for subj, req_count in cinfo["subjects"].items():
+                elig_tids = [fixed_map[(cid, subj)]] if (fixed_map and (cid, subj) in fixed_map) else teachers_by_subject[subj.lower()]
+                for tid in elig_tids:
+                    uvar = m.NewBoolVar(f"use_c{cid}_{subj}_t{tid}")
+                    uv[(cid, subj, tid)] = uvar
+                    slot_vars = []
+                    for d, p in all_slots:
+                        var = m.NewBoolVar(f"x_c{cid}_{d}_p{p}_{subj}_t{tid}")
+                        xv[(cid, d, p, subj, tid)] = var
+                        slot_vars.append(var)
+                    # Single implied bound avoids 10,000+ redundant var <= uvar constraints!
+                    if len(elig_tids) > 1:
+                        m.Add(sum(slot_vars) <= req_count * uvar)
+                    else:
+                        m.Add(uvar == 1)
+        for cid, cinfo in resolved_classes.items():
+            for subj, req_count in cinfo["subjects"].items():
+                elig_tids = [fixed_map[(cid, subj)]] if (fixed_map and (cid, subj) in fixed_map) else teachers_by_subject[subj.lower()]
+                m.Add(sum(xv[(cid, d, p, subj, tid)] for d, p in all_slots for tid in elig_tids) == req_count)
+        for cid, cinfo in resolved_classes.items():
+            for d, p in all_slots:
+                cv = [
+                    xv[(cid, d, p, subj, tid)]
                     for subj in cinfo["subjects"]
-                    for tid in teachers_by_subject[subj.lower()]
-                ) <= 1
-            )
-
-    # Constraint 3: Zero teacher clash
-    for tid in teachers:
-        for d, p in all_slots:
-            vars_at_slot = [
-                x[(cid, d, p, subj, tid)]
+                    for tid in ([fixed_map[(cid, subj)]] if (fixed_map and (cid, subj) in fixed_map) else teachers_by_subject[subj.lower()])
+                ]
+                if cv:
+                    m.Add(sum(cv) <= 1)
+        for tid in teachers:
+            for d, p in all_slots:
+                tv = [
+                    xv[(cid, d, p, subj, tid)]
+                    for cid, cinfo in resolved_classes.items()
+                    for subj in cinfo["subjects"]
+                    if (fixed_map and fixed_map.get((cid, subj)) == tid) or ((not fixed_map) and tid in teachers_by_subject[subj.lower()])
+                ]
+                if len(tv) > 1:
+                    m.Add(sum(tv) <= 1)
+        for tid, tinfo in teachers.items():
+            all_t = [
+                xv[(cid, d, p, subj, tid)]
                 for cid, cinfo in resolved_classes.items()
                 for subj in cinfo["subjects"]
-                if tid in teachers_by_subject[subj.lower()]
+                if (fixed_map and fixed_map.get((cid, subj)) == tid) or ((not fixed_map) and tid in teachers_by_subject[subj.lower()])
+                for d, p in all_slots
             ]
-            if vars_at_slot:
-                model.Add(sum(vars_at_slot) <= 1)
+            if all_t:
+                m.Add(sum(all_t) <= tinfo["max_periods"])
+        excess_vars = []
+        for cid, cinfo in resolved_classes.items():
+            for subj in cinfo["subjects"]:
+                elig_tids = [fixed_map[(cid, subj)]] if (fixed_map and (cid, subj) in fixed_map) else teachers_by_subject[subj.lower()]
+                for d in slots_by_day:
+                    dv = [xv[(cid, d, p, subj, tid)] for p in slots_by_day[d] for tid in elig_tids]
+                    if len(dv) > 2:
+                        m.Add(sum(dv) <= 2)
+                    if len(dv) > 1:
+                        exc = m.NewIntVar(0, 1, f"exc_c{cid}_{d}_{subj}")
+                        m.Add(sum(dv) - 1 <= exc)
+                        excess_vars.append(exc)
+        obj = []
+        if not fixed_map:
+            obj.extend(10 * uvar for uvar in uv.values())
+        obj.extend(6 * exc for exc in excess_vars)
+        obj.extend((p - 5) * var for (cid, d, p, subj, tid), var in xv.items() if p >= 7)
+        m.Minimize(sum(obj))
+        sv = cp_model.CpSolver()
+        sv.parameters.max_time_in_seconds = time_limit
+        sv.parameters.num_search_workers = max(1, int(os.getenv("ORTOOLS_WORKERS", "1")))
+        return sv, sv.Solve(m), xv
 
-    # Constraint 4: Teacher weekly max periods
-    for tid, tinfo in teachers.items():
-        all_t_vars = [
-            x[(cid, d, p, subj, tid)]
-            for cid, cinfo in resolved_classes.items()
-            for subj in cinfo["subjects"]
-            if tid in teachers_by_subject[subj.lower()]
-            for d, p in all_slots
-        ]
-        if all_t_vars:
-            model.Add(sum(all_t_vars) <= tinfo["max_periods"])
+    # Pre-assign 1 consistent teacher per (class, subject) greedily by lowest load ratio
+    pre_assign: Dict[Tuple[int, str], int] = {}
+    t_load = {tid: 0 for tid in teachers}
+    pre_ok = True
+    pairs = sorted(
+        [(cid, subj, cnt) for cid, cinfo in resolved_classes.items() for subj, cnt in cinfo["subjects"].items()],
+        key=lambda item: (len(teachers_by_subject[item[1].lower()]), -item[2]),
+    )
+    for cid, subj, cnt in pairs:
+        elig = [tid for tid in teachers_by_subject[subj.lower()] if t_load[tid] + cnt <= teachers[tid]["max_periods"]]
+        if not elig:
+            pre_ok = False
+            break
+        pick = min(elig, key=lambda tid: (t_load[tid] / max(1, teachers[tid]["max_periods"]), t_load[tid], tid))
+        pre_assign[(cid, subj)] = pick
+        t_load[pick] += cnt
 
-    # Constraint 5: Spread subjects evenly across days (hard cap 2/day, soft penalty for >1/day)
-    excess_same_day_vars = []
-    for cid, cinfo in resolved_classes.items():
-        for subj in cinfo["subjects"]:
-            elig_tids = teachers_by_subject[subj.lower()]
-            for d in slots_by_day:
-                day_vars = [
-                    x[(cid, d, p, subj, tid)]
-                    for p in slots_by_day[d]
-                    for tid in elig_tids
-                ]
-                if len(day_vars) > 2:
-                    model.Add(sum(day_vars) <= 2)
-                if len(day_vars) > 1:
-                    exc = model.NewIntVar(0, 1, f"exc_c{cid}_{d}_{subj}")
-                    model.Add(sum(day_vars) - 1 <= exc)
-                    excess_same_day_vars.append(exc)
-
-    # Soft objective:
-    #  1) Prefer ONE consistent teacher per (class, subject) [weight 10]
-    #  2) Prefer at most 1 period per subject per day [weight 6]
-    #  3) Slightly prefer filling earlier periods (1..6) so gaps appear at the end of the day [weight 1]
-    obj_terms = []
-    for uvar in uses.values():
-        obj_terms.append(10 * uvar)
-    for exc in excess_same_day_vars:
-        obj_terms.append(6 * exc)
-    for (cid, d, p, subj, tid), var in x.items():
-        if p >= 7:
-            obj_terms.append((p - 5) * var)
-
-    model.Minimize(sum(obj_terms))
-
-    solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = 25.0
-    solver.parameters.num_search_workers = max(1, int(os.getenv("ORTOOLS_WORKERS", "1")))
-    status = solver.Solve(model)
+    solver = None
+    status = cp_model.UNKNOWN
+    x = {}
+    if pre_ok:
+        solver, status, x = _solve_with_fixed_teachers(pre_assign, 8.0)
+    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        solver, status, x = _solve_with_fixed_teachers(None, 22.0)
 
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         # Provide diagnostic breakdown of tightest teachers/subjects
@@ -1895,15 +1898,29 @@ def _render_html_to_pdf(html_content: str, output_name: Union[str, Path]) -> dic
             "status": "error",
             "error": f"WeasyPrint is unavailable in this environment ({e}).",
         }
-    def _safe_pdf_url_fetcher(url: str, *args: Any, **kwargs: Any) -> Dict[str, Any]:
-        # Hardened OWASP SSRF/LFI guard: allow ONLY inline data:image/ URIs (zero http/https/file fetches).
-        low = str(url or "").strip().lower()
-        if not low.startswith("data:image/"):
-            raise ValueError(f"Blocked external/non-image URL inside PDF renderer: {low[:32]}")
-        from weasyprint import default_url_fetcher
-        return default_url_fetcher(url, *args, **kwargs)
+    def _is_allowed_pdf_url(url: str) -> bool:
+        return str(url or "").strip().lower().startswith("data:image/")
 
-    html_obj = HTML(string=html_content, url_fetcher=_safe_pdf_url_fetcher)
+    try:
+        # WeasyPrint 68+ requires a URLFetcher object (with _fail_on_errors / fetch method)
+        from weasyprint.urls import URLFetcher
+
+        class _SafeDataImageURLFetcher(URLFetcher):
+            def fetch(self, url: str, headers=None):
+                if not _is_allowed_pdf_url(url):
+                    raise ValueError(f"Blocked external/non-image URL inside PDF renderer: {str(url or '')[:32]}")
+                return super().fetch(url, headers=headers)
+
+        safe_fetcher: Any = _SafeDataImageURLFetcher()
+    except Exception:
+        # WeasyPrint <66 compatibility: plain callable url_fetcher
+        def safe_fetcher(url: str, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+            if not _is_allowed_pdf_url(url):
+                raise ValueError(f"Blocked external/non-image URL inside PDF renderer: {str(url or '')[:32]}")
+            from weasyprint import default_url_fetcher
+            return default_url_fetcher(url, *args, **kwargs)
+
+    html_obj = HTML(string=html_content, url_fetcher=safe_fetcher)
     pdf_bytes = html_obj.write_pdf()
     del html_obj
     del HTML

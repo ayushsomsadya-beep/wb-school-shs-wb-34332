@@ -75,8 +75,10 @@
     return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
   function initials(name) {
-    const parts = String(name || 'T').trim().split(/\s+/);
-    return ((parts[0] || '')[0] || 'T').toUpperCase() + ((parts[1] || parts[0] || '')[1] || '').toUpperCase();
+    const parts = String(name || 'T').trim().split(/\s+/).filter(Boolean);
+    if (!parts.length) return 'T';
+    if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+    return parts[0].slice(0, 2).toUpperCase();
   }
   function subColor(name) {
     let h = 0; const s = String(name || '');
@@ -162,7 +164,7 @@
       if (resp.ok) {
         const d = await resp.json();
         state.serverReady = true;
-        state.wakeStage = d.stage || 'Server ready — sign in with your Student ID.';
+        state.wakeStage = 'Server ready — sign in with your School Code, Student ID & Password.';
       } else {
         state.serverReady = false;
         state.wakeStage = `Starting school server (HTTP ${resp.status}, usually ~50s after idle)...`;
@@ -420,7 +422,7 @@
               <h1 style="font-size:24px;font-weight:600;color:var(--paper);">Class Room · Daily Diary</h1>
               <p style="font-size:13px;color:var(--bone-soft);">Classwork &amp; Homework posted by your teachers for <strong>${esc(state.student.class_name)}-${esc(state.student.section)}</strong>. Read-only — no student upload needed.</p>
             </div>
-            <span id="d-count" class="chip chip--chartreuse tabular">${init.count} entries</span>
+            <span id="d-count" class="chip chip--chartreuse tabular">${init.count} ${init.count === 1 ? 'entry' : 'entries'}</span>
           </div>
           <div class="pill-strip">
             ${subjects.map((s) => `<button type="button" class="filter-pill ${state.diarySub === s ? 'is-active' : ''}" data-dsub="${esc(s)}">${s !== 'All' ? `<span class="sub-dot" style="background:${subColor(s)};"></span>` : ''}${esc(s)}</button>`).join('')}
@@ -444,7 +446,7 @@
       const feedEl = document.getElementById('d-feed');
       const cntEl = document.getElementById('d-count');
       if (feedEl) { feedEl.innerHTML = upd.html; bindAttachments(feedEl); }
-      if (cntEl) cntEl.textContent = `${upd.count} entries`;
+      if (cntEl) cntEl.textContent = `${upd.count} ${upd.count === 1 ? 'entry' : 'entries'}`;
     };
   }
 
@@ -601,8 +603,8 @@
     main.innerHTML = `
       <div class="surface surface-moss stack-sm">
         <h1 style="font-size:22px;font-weight:600;color:var(--paper);">School Notices &amp; Circulars</h1>
-        <div class="table-wrap"><table class="data-table"><thead><tr><th>Notice PDF</th><th>Size</th><th>Date</th><th>Action</th></tr></thead><tbody>
-          ${state.notices.length ? state.notices.map((n) => `<tr><td class="mono">${esc(n.filename)}</td><td>${esc(n.size_kb)} KB</td><td class="mono">${esc(n.modified || '')}</td><td><button type="button" class="btn btn--sm btn--chartreuse" data-ndl="${esc(n.filename)}">Download</button></td></tr>`).join('') : '<tr><td colspan="4">No school notices published yet.</td></tr>'}
+        <div class="table-wrap"><table class="data-table"><thead><tr><th>Notice</th><th>Size</th><th>Date</th><th>Action</th></tr></thead><tbody>
+          ${state.notices.length ? state.notices.map((n) => `<tr><td><strong>${esc(n.title || n.filename)}</strong><div class="mono" style="font-size:10.5px;opacity:0.65;">${esc(n.filename)}</div></td><td>${esc(n.size_kb)} KB</td><td class="mono">${esc(n.modified || '')}</td><td><button type="button" class="btn btn--sm btn--chartreuse" data-ndl="${esc(n.filename)}">Download</button></td></tr>`).join('') : '<tr><td colspan="4">No school notices published yet.</td></tr>'}
         </tbody></table></div>
       </div>`;
     main.querySelectorAll('[data-ndl]').forEach((b) => {

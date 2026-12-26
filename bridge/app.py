@@ -820,6 +820,36 @@ def _school_dict() -> dict:
 def _safe_user_payload(u: dict) -> dict:
     return {k: v for k, v in u.items() if not k.startswith("_")}
 
+def _compress_mdm_image(raw: bytes, orig_ext: str) -> tuple:
+    """Server-side WebP compression (max 1024px, targets ~50-120 KB) so direct API uploads cannot bloat Drive."""
+    try:
+        import io
+        from PIL import Image, ImageOps
+        with Image.open(io.BytesIO(raw)) as im:
+            im = ImageOps.exif_transpose(im)
+            if im.mode != "RGB":
+                im = im.convert("RGB")
+            w, h = im.size
+            if max(w, h) > 1024:
+                im.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            im.save(buf, format="WEBP", quality=72, method=4)
+            comp = buf.getvalue()
+            if len(comp) > 130 * 1024:
+                if max(im.size) > 800:
+                    im.thumbnail((800, 800), Image.Resampling.LANCZOS)
+                buf2 = io.BytesIO()
+                im.save(buf2, format="WEBP", quality=54, method=4)
+                if len(buf2.getvalue()) < len(comp):
+                    comp = buf2.getvalue()
+            if comp and len(comp) < len(raw):
+                return comp, ".webp", "image/webp"
+    except Exception as exc:
+        print(f"[MDM] Server-side compression skipped ({type(exc).__name__}): {exc}", flush=True)
+    mime = {".webp": "image/webp", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}[orig_ext]
+    return raw, orig_ext, mime
+
+
 def _record_pdf_metadata(tool_name: str, args: dict, res: dict, user: dict) -> None:
     """Persist PDF ownership in pdf_records for strict Q18 download RBAC."""
     if not isinstance(res, dict) or res.get("status") != "ok":
@@ -845,10 +875,19 @@ def _record_pdf_metadata(tool_name: str, args: dict, res: dict, user: dict) -> N
                     student_id, class_id = sr["id"], sr["class_id"]
             except Exception:
                 pass
+        title_val = ""
+        if category == "notice":
+            title_val = str(args.get("title") or "").strip()[:160]
+        elif category == "routine":
+            title_val = str(args.get("class_label") or args.get("title") or "").strip()[:160]
+        try:
+            conn.execute("ALTER TABLE pdf_records ADD COLUMN title TEXT DEFAULT ''")
+        except Exception:
+            pass
         conn.execute(
-            """INSERT OR REPLACE INTO pdf_records (filename, category, class_id, student_id, created_by, created_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (Path(str(fname)).name, category, class_id, student_id, user.get("id"), now_ist_str()),
+            """INSERT OR REPLACE INTO pdf_records (filename, category, class_id, student_id, created_by, created_at, title)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (Path(str(fname)).name, category, class_id, student_id, user.get("id"), now_ist_str(), title_val),
         )
         conn.commit()
 
@@ -1218,6 +1257,8 @@ def archive_post(post_id: int, request: Request, user: dict = Depends(require_su
             raise HTTPException(status_code=404, detail="Post not found.")
         if p["is_super_admin"]:
             raise HTTPException(status_code=400, detail="Cannot remove the supreme Admin post.")
+        if p["is_default"]:
+            raise HTTPException(status_code=400, detail=f"Cannot remove system default post '{p['name']}'.")
         active_users = conn.execute("SELECT COUNT(*) FROM users WHERE post_id=? AND is_active=1", (post_id,)).fetchone()[0]
         if active_users > 0:
             raise HTTPException(status_code=409, detail=f"Cannot archive '{p['name']}' while {active_users} active user(s) hold it. Move them to another post first.")
@@ -2530,7 +2571,7 @@ def api_inspector_overview(user: dict = Depends(require_head_or_inspector)):
         mdm_logs = [dict(r) for r in conn.execute("SELECT date, students_fed_primary, students_fed_upper_primary, rice_kg_used, menu FROM mdm_logs ORDER BY date DESC LIMIT 60").fetchall()]
         mdm_photos = [dict(r) for r in conn.execute("SELECT id, date, filename, size_kb, caption, uploaded_by_name, created_at_ist FROM mdm_photos WHERE is_active=1 AND date >= ? ORDER BY date DESC, id DESC LIMIT 60", (cutoff,)).fetchall()]
         diary = [dict(r) for r in conn.execute(
-            """SELECT d.id, d.subject, d.entry_type, d.entry_date, d.book_name, d.page_no, d.topic, d.subtopic,
+            """SELECT d.id, d.class_id, d.subject, d.entry_type, d.entry_date, d.book_name, d.page_no, d.topic, d.subtopic,
                       d.body_text, d.attachment_name, d.author_name, d.author_post, d.created_at_ist,
                       c.class_name, c.section
                FROM diary_entries d JOIN classes c ON d.class_id=c.id
@@ -2773,9 +2814,9 @@ async def api_upload_mdm_photo(
     raw = await photo.read()
     if len(raw) > MAX_MDM_PHOTO_BYTES or not _is_valid_image_bytes(raw):
         raise HTTPException(status_code=400, detail="Invalid or oversized MDM photo (max 2 MB after compression).")
+    raw, save_ext, mime = await asyncio.to_thread(_compress_mdm_image, raw, ext)
     ts = now_ist().strftime("%Y%m%d_%H%M%S")
-    fname = f"mdm_{pdate}_{ts}_{secrets.token_hex(3)}{ext}"
-    mime = {".webp": "image/webp", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}[ext]
+    fname = f"mdm_{pdate}_{ts}_{secrets.token_hex(3)}{save_ext}"
     await asyncio.to_thread(get_active_store().upload_session_file, "mdm_photos", fname, raw, mime)
     size_kb = round(len(raw) / 1024.0, 1)
     def _insert_mdm():
@@ -3220,8 +3261,23 @@ def student_class_timetable(student: dict = Depends(get_current_student)):
 def student_notices(student: dict = Depends(get_current_student)):
     pdfs = get_active_store().list_pdfs()
     with get_conn() as conn:
-        rec_map = {r["filename"]: r["category"] for r in conn.execute("SELECT filename, category FROM pdf_records").fetchall()}
-    notices = [p for p in pdfs if (rec_map[p["filename"]] == "notice" if p["filename"] in rec_map else p["filename"].startswith("notice_"))]
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(pdf_records)").fetchall()}
+        if "title" in cols:
+            rec_rows = conn.execute("SELECT filename, category, title FROM pdf_records").fetchall()
+            rec_map = {r["filename"]: (r["category"], r["title"] or "") for r in rec_rows}
+        else:
+            rec_rows = conn.execute("SELECT filename, category FROM pdf_records").fetchall()
+            rec_map = {r["filename"]: (r["category"], "") for r in rec_rows}
+    notices = []
+    for p in pdfs:
+        fn = p["filename"]
+        cat, ttl = rec_map.get(fn, ("", ""))
+        if (cat == "notice") if fn in rec_map else fn.startswith("notice_"):
+            if not ttl:
+                stem = Path(fn).stem
+                parts = re.sub(r"_\d{8}_\d{6}$", "", stem).replace("notice_", "", 1)
+                ttl = f"School Notice ({parts.replace('_', ' ').strip()})" if parts else fn
+            notices.append({**p, "title": ttl})
     return {"status": "ok", "notices": notices}
 
 
