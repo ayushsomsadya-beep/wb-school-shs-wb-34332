@@ -509,9 +509,8 @@ def execute_tool(tool_name: str, raw_args: Any) -> Tuple[dict, List[str]]:
 
     return output, produced_files
 
-def _resolve_fallback_model(client: Any, failed_model: str) -> Optional[str]:
-    """Query OpenAI-compatible /models once on NotFoundError to pick an active Flash/chat model."""
-    global MODEL_NAME
+def _candidate_fallback_models(client: Any, failed_model: str, tried: set) -> List[str]:
+    """Query OpenAI-compatible /models once on NotFoundError to pick active Flash/chat models (newest first)."""
     try:
         listed = client.models.list()
         ids = []
@@ -520,34 +519,27 @@ def _resolve_fallback_model(client: Any, failed_model: str) -> Optional[str]:
             if not mid:
                 continue
             ids.append(mid.split("/", 1)[1] if mid.startswith("models/") else mid)
-        bad_tokens = ("embed", "imagen", "veo", "tts", "audio", "whisper", "vision", "aqa", "learnlm", "robotics", "computer-use", "image")
-        preferred = [
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite",
-            "gemini-flash-latest",
-            "gemini-2.0-flash",
-            "gemini-2.0-flash-lite",
-            "gemini-1.5-flash",
-        ]
-        id_set = {i for i in ids if i != failed_model}
-        for p in preferred:
-            if p in id_set:
-                MODEL_NAME = p
-                print(f"[AI] Model '{failed_model}' not found; switched to '{p}'.", flush=True)
-                return p
+        bad_tokens = ("embed", "imagen", "veo", "tts", "audio", "whisper", "vision", "aqa", "learnlm", "robotics", "computer-use", "image", "exp", "001")
+        id_set = [i for i in ids if i != failed_model and i not in tried]
+        print(f"[AI] Model '{failed_model}' failed; live models sample={ids[:20]}", flush=True)
+        # Prioritize newest flash aliases first (3.x -> flash-latest -> 2.5 -> 2.0)
+        ranked: List[str] = []
+        for pref in ("gemini-flash-latest", "gemini-3-flash-preview", "gemini-3-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"):
+            if pref in id_set and pref not in ranked:
+                ranked.append(pref)
         for i in sorted(id_set, reverse=True):
             low = i.lower()
-            if "flash" in low and not any(t in low for t in bad_tokens):
-                MODEL_NAME = i
-                print(f"[AI] Model '{failed_model}' not found; switched to '{i}'.", flush=True)
-                return i
-        print(f"[AI] Model '{failed_model}' not found; available sample={ids[:12]}", flush=True)
+            if "flash" in low and not any(t in low for t in bad_tokens) and i not in ranked:
+                ranked.append(i)
+        return ranked[:6]
     except Exception as list_exc:
         print(f"[AI] Could not list models after NotFoundError: {type(list_exc).__name__}: {list_exc}", flush=True)
-    return None
+        return []
 
 
 def _chat_completion_with_model_fallback(client: Any, messages: List[Dict[str, Any]], temperature: float):
+    global MODEL_NAME
+    tried = {MODEL_NAME}
     try:
         return client.chat.completions.create(
             model=MODEL_NAME,
@@ -559,18 +551,30 @@ def _chat_completion_with_model_fallback(client: Any, messages: List[Dict[str, A
     except Exception as exc:
         ename = type(exc).__name__
         emsg = str(exc)
-        if ename == "NotFoundError" or "404" in emsg or "not found" in emsg.lower():
-            print(f"[AI] {ename} for model='{MODEL_NAME}': {emsg[:240]}", flush=True)
-            alt = _resolve_fallback_model(client, MODEL_NAME)
-            if alt:
-                return client.chat.completions.create(
+        if ename != "NotFoundError" and "404" not in emsg and "not found" not in emsg.lower():
+            raise
+        print(f"[AI] {ename} for model='{MODEL_NAME}': {emsg[:240]} body={getattr(exc, 'body', '')}", flush=True)
+        last_exc = exc
+        for alt in _candidate_fallback_models(client, MODEL_NAME, tried):
+            tried.add(alt)
+            try:
+                resp = client.chat.completions.create(
                     model=alt,
                     messages=messages,
                     tools=TOOLS,
                     tool_choice="auto",
                     temperature=temperature,
                 )
-        raise
+                MODEL_NAME = alt
+                print(f"[AI] Switched active model to '{alt}'.", flush=True)
+                return resp
+            except Exception as alt_exc:
+                a_name = type(alt_exc).__name__
+                if a_name != "NotFoundError" and "404" not in str(alt_exc):
+                    raise
+                print(f"[AI] Fallback '{alt}' also returned {a_name}: {str(alt_exc)[:160]}", flush=True)
+                last_exc = alt_exc
+        raise last_exc
 
 
 def run_agent(
