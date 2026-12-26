@@ -704,6 +704,7 @@
       if (state.brain.colab_reachable && state.authMode === 'register') renderSetupWizard(authEl);
       else renderLogin(authEl);
     }
+    if (window.WBThemes) window.WBThemes.syncTriggerButtons();
   }
 
   // ==========================================================================
@@ -714,7 +715,10 @@
       <div class="auth-box stack-md">
         <div class="row-between">
           <div class="brand-lockup"><img class="brand-mark" src="./icons/logo-mark.png" alt="School Manager logo" /><div class="brand-wordmark">wb school ai</div></div>
-          <span class="chip chip--lilac">Private workspace</span>
+          <div class="row-wrap">
+            <button type="button" class="btn--theme" data-theme-trigger>Theme</button>
+            <span class="chip chip--lilac">Private workspace</span>
+          </div>
         </div>
         <div id="auth-wake-slot" role="status" aria-live="polite">${wakeBarHtml()}</div>
         <div class="surface surface-moss stack-md">
@@ -805,6 +809,7 @@
           <div class="brand-lockup"><img class="brand-mark" src="./icons/logo-mark.png" alt="School Manager logo" /><div class="brand-wordmark">wb school ai</div></div>
           <div class="row-wrap">
             <span class="chip chip--chartreuse">Register School · Admin Only</span>
+            <button type="button" class="btn--theme" data-theme-trigger>Theme</button>
             <a class="btn btn--sm btn--outline" href="./privacy.html">Privacy policy</a>
             <button type="button" id="back-login-btn" class="btn btn--sm btn--outline">← Back to Sign In</button>
           </div>
@@ -1073,6 +1078,7 @@
         <strong style="font-size:15px;color:var(--soil);">${esc(names[state.activeView] || '')}</strong>
       </div>
       <div class="topbar-right">
+        <button type="button" class="btn--theme" data-theme-trigger>Theme</button>
         ${state.schoolCode ? `<span class="chip chip--sand mono">${esc(state.schoolCode)}</span>` : ''}
         <span class="chip chip--soil">Session ${esc(state.currentSession)}</span>
         <span id="topbar-brain-pill" class="chip ${st === 'ready' ? 'chip--chartreuse' : st === 'waking' ? 'chip--terracotta' : 'chip--oxblood'}">

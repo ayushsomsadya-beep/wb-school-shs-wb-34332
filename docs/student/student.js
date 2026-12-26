@@ -213,6 +213,7 @@
       shellEl.hidden = true; authEl.hidden = false;
       renderLogin(authEl);
     }
+    if (window.WBThemes) window.WBThemes.syncTriggerButtons();
   }
 
   function renderLogin(el) {
@@ -220,7 +221,10 @@
       <div class="auth-box stack-md">
         <div class="row-between">
           <div class="brand-lockup"><img class="brand-mark" src="../icons/logo-mark.png" alt="School Manager logo" /><div class="brand-wordmark">wb school ai</div></div>
-          <span class="chip chip--lilac">Student &amp; Parent Portal</span>
+          <div class="row-wrap">
+            <button type="button" class="btn--theme" data-theme-trigger>Theme</button>
+            <span class="chip chip--lilac">Student &amp; Parent Portal</span>
+          </div>
         </div>
         <div id="st-wake-slot" role="status" aria-live="polite">${wakePillHtml()}</div>
         <div class="surface surface-moss stack-md">
@@ -336,6 +340,7 @@
         </div>
       </div>
       <div class="topbar-right">
+        <button type="button" class="btn--theme" data-theme-trigger>Theme</button>
         <div class="st-profile-chip">
           <span class="staff-avatar" style="width:28px;height:28px;font-size:11px;border-radius:9999px;">${esc(initials(st.name))}</span>
           <span><strong>${esc(st.name)}</strong> · ${esc(st.class_name)}-${esc(st.section)} · <span class="mono">${esc(st.student_uid)}</span></span>
