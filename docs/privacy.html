@@ -62,7 +62,7 @@
             <li><strong>School records:</strong> databases, teacher photos, PDF notices, report cards, class diary entries, student-teacher chats, and yearly archives are stored only inside each school's own Google Drive folder.</li>
             <li><strong>School directory:</strong> the routing registry stores only the School Code, school name, linked Google email address, and an AES-256-GCM encrypted Google Drive token so the server can reach the right Drive folder.</li>
             <li><strong>Temporary server memory:</strong> the backend server stores no permanent school records. Working database copies are cleared automatically after idle periods and on shutdown.</li>
-            <li><strong>Browser storage:</strong> login tokens stay only in tab-scoped <span class="mono">sessionStorage</span> and clear when the tab closes. The app uses no advertising cookies, no analytics trackers, and no <span class="mono">localStorage</span>.</li>
+            <li><strong>Browser storage:</strong> login tokens stay only in tab-scoped <span class="mono">sessionStorage</span> and clear when the tab closes. Only your chosen display theme name is saved in <span class="mono">localStorage</span> so your selected theme persists when you reopen the app. The app uses no advertising cookies and no analytics trackers.</li>
             <li><strong>Mid-Day Meal photos:</strong> optional meal photos are kept for 7 days only. Older images are permanently deleted from both the database and Google Drive.</li>
           </ul>
         </section>

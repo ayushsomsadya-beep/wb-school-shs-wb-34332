@@ -1,6 +1,6 @@
 /* ==========================================================================
    WB School AI — Shared Theme Engine (Loam o03 Default + 20 Presets)
-   Tab-scoped sessionStorage ONLY (zero localStorage / zero cookies / zero tracking).
+   Saved ONLY as theme ID in localStorage (zero tokens / zero school data / zero tracking).
    ========================================================================== */
 (function () {
   'use strict';
@@ -45,8 +45,15 @@
 
   function getThemeId() {
     try {
-      const saved = sessionStorage.getItem(STORAGE_KEY);
+      const saved = localStorage.getItem(STORAGE_KEY);
       if (saved && BY_ID[saved]) return saved;
+    } catch (_) {}
+    try {
+      const legacy = sessionStorage.getItem(STORAGE_KEY);
+      if (legacy && BY_ID[legacy]) {
+        try { localStorage.setItem(STORAGE_KEY, legacy); } catch (_) {}
+        return legacy;
+      }
     } catch (_) {}
     return 'loam';
   }
@@ -64,7 +71,8 @@
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) meta.setAttribute('content', t.bar);
     if (persist) {
-      try { sessionStorage.setItem(STORAGE_KEY, t.id); } catch (_) {}
+      try { localStorage.setItem(STORAGE_KEY, t.id); } catch (_) {}
+      try { sessionStorage.removeItem(STORAGE_KEY); } catch (_) {}
     }
     syncTriggerButtons(t);
     return t;
@@ -116,7 +124,7 @@
         <div class="row-between" style="flex-wrap:wrap;gap:10px;">
           <div>
             <h2 style="font-size:20px;font-weight:600;color:var(--soil);">Workspace Themes</h2>
-            <p style="font-size:12.5px;color:var(--soil-soft);">Default Loam o03 + 20 sharp palettes. Saved for this browser tab (zero localStorage/cookies).</p>
+            <p style="font-size:12.5px;color:var(--soil-soft);">Default Loam o03 + 20 sharp palettes. Saved locally on this device (theme name only — zero school data).</p>
           </div>
           <div class="row-wrap">
             <button type="button" class="btn btn--sm btn--outline-dark" id="wb-theme-reset">Reset Default</button>
