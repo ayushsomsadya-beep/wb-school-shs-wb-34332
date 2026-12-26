@@ -230,7 +230,7 @@
           <form id="st-login-form" class="stack-sm">
             <div class="field"><label for="st-sc">School Code</label><input id="st-sc" class="input mono" required autocomplete="off" value="${esc(state.schoolCode)}" placeholder="BHS-01" /></div>
             <div class="field"><label for="st-uid">Student ID</label><input id="st-uid" class="input mono" required autocomplete="off" placeholder="S26-0001" /></div>
-            <div class="field"><label for="st-pw">Password</label><input id="st-pw" class="input" type="password" required autocomplete="off" placeholder="Enter password" /></div>
+            <div class="field"><label for="st-pw">Password</label><input id="st-pw" class="input" type="password" required autocomplete="current-password" placeholder="Enter password" /></div>
             <div class="row-between" style="flex-wrap:wrap;gap:10px;padding-top:4px;">
               ${splitCta('Sign In', 'chartreuse', `id="st-login-btn" type="submit" ${state.serverReady ? '' : 'disabled'}`)}
               <a class="btn btn--sm btn--outline" href="../">Staff / Inspector Login →</a>

@@ -13,6 +13,7 @@ each school's own Google Drive. Plaintext Google refresh tokens are NEVER stored
 import base64
 import datetime
 import hashlib
+import logging
 import os
 import re
 import secrets
@@ -24,6 +25,8 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+_log = logging.getLogger("wb_school.registry")
 
 TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "").strip()
 TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "").strip()
@@ -85,9 +88,16 @@ def _decrypt_token(ct_b64: str, nonce_b64: str, key: bytes) -> str:
 
 
 def _turso_http_url(raw_url: str) -> str:
-    url = raw_url.strip().rstrip("/")
-    if url.startswith("libsql://"):
+    url = str(raw_url or "").strip().strip('"').strip("'").rstrip("/")
+    low = url.lower()
+    if low.startswith("libsql://"):
         url = "https://" + url[len("libsql://"):]
+    elif low.startswith("wss://"):
+        url = "https://" + url[len("wss://"):]
+    elif low.startswith("ws://"):
+        url = "http://" + url[len("ws://"):]
+    elif not low.startswith("https://") and not low.startswith("http://"):
+        url = "https://" + url
     return f"{url}/v2/pipeline"
 
 
@@ -178,8 +188,23 @@ class TenantRegistry:
     def _client(self) -> httpx.Client:
         with self._client_lock:
             if self._http_client is None:
-                self._http_client = httpx.Client(timeout=25.0)
+                self._http_client = httpx.Client(
+                    timeout=25.0,
+                    limits=httpx.Limits(max_keepalive_connections=4, keepalive_expiry=10.0),
+                )
             return self._http_client
+
+    def _reset_client(self, failed_client: Optional[httpx.Client] = None) -> None:
+        with self._client_lock:
+            if failed_client is not None and self._http_client is not failed_client:
+                return
+            old = self._http_client
+            self._http_client = None
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
 
     def close(self) -> None:
         with self._lock, self._client_lock:
@@ -217,11 +242,33 @@ class TenantRegistry:
                 {"type": "close"},
             ]
         }
-        resp = self._client().post(
-            url,
-            headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
-            json=payload,
-        )
+        resp = None
+        last_exc: Optional[Exception] = None
+        for attempt in range(2):
+            client = self._client()
+            try:
+                resp = client.post(
+                    url,
+                    headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                    json=payload,
+                )
+                break
+            except (
+                httpx.RemoteProtocolError,
+                httpx.ReadError,
+                httpx.WriteError,
+                httpx.ConnectError,
+                httpx.PoolTimeout,
+                httpx.ReadTimeout,
+            ) as exc:
+                last_exc = exc
+                self._reset_client(client)
+                if attempt == 0:
+                    _log.warning("Turso connection reset (%s); retrying once on fresh connection.", type(exc).__name__)
+                    continue
+                raise
+        if resp is None:
+            raise last_exc or RuntimeError("Turso registry request failed.")
         if resp.status_code != 200:
             raise RuntimeError(f"Turso registry error ({resp.status_code}).")
         data = resp.json()

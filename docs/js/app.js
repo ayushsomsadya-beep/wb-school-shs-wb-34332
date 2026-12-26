@@ -521,7 +521,7 @@
           <span class="mono" style="font-size:12px;color:var(--bone-soft);">${esc(b.model_name || 'AI ready')}</span>
         </div>
         <div class="wake-track" role="progressbar" aria-label="Server status" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${b.progress_pct}"><div class="wake-fill" style="transform:scaleX(${scale})"></div></div>
-        <div style="font-size:12.5px;color:var(--bone-soft);">${esc(b.stage || '')}</div>
+        <div style="font-size:12.5px;color:var(--bone-soft);">${esc(state.authMode === 'register' && b.colab_reachable ? 'Server ready — complete Step 1 and Step 2 below to register your school.' : (b.stage || ''))}</div>
       </div>`;
   }
 
@@ -721,8 +721,8 @@
           <div id="login-err" class="notice-box" role="alert" hidden></div>
           <form id="login-form" class="stack-sm">
             <div class="field"><label>School Code</label><input id="l-scode" class="input mono" required autocomplete="off" value="${esc(state.schoolCode)}" placeholder="BHS-01" /></div>
-            <div class="field"><label>Username</label><input id="l-user" class="input" required autocomplete="off" placeholder="Enter your username" /></div>
-            <div class="field"><label>Password</label><input id="l-pass" class="input" type="password" required autocomplete="off" placeholder="Enter password" /></div>
+            <div class="field"><label>Username</label><input id="l-user" class="input" required autocomplete="username" placeholder="Enter your username" /></div>
+            <div class="field"><label>Password</label><input id="l-pass" class="input" type="password" required autocomplete="current-password" placeholder="Enter password" /></div>
             <div class="row-between" style="flex-wrap:wrap;gap:10px;padding-top:4px;">
               ${splitCta(state.brain.colab_reachable ? 'Sign In' : 'Waking Server…', 'chartreuse', `id="login-submit-btn" type="submit" style="align-self:flex-start;" ${state.brain.colab_reachable ? '' : 'disabled'}`)}
               <div class="row-wrap">
@@ -762,7 +762,24 @@
           state.activeView = 'overview';
           toast(`Signed in as ${state.user.full_name} (${state.user.post_name})`, 'ok');
           render();
-        } catch (ex) { err.textContent = ex.message; err.hidden = false; }
+        } catch (ex) {
+          // If network/server hiccup occurred right after DB/Drive write, verify real status before trapping user.
+          if (!ex.status && state.schoolCode) {
+            try {
+              const chk = await api(`/api/setup/status?school_code=${encodeURIComponent(state.schoolCode)}`);
+              if (chk && chk.setup_required === false) {
+                state.setupToken = '';
+                try { sessionStorage.removeItem('wbs_setup_token'); } catch (_) {}
+                state.setupRequired = false;
+                state.authMode = 'login';
+                toast('School setup finished — sign in with your new Admin account.', 'ok');
+                render();
+                return;
+              }
+            } catch (_) {}
+          }
+          err.textContent = ex.message; err.hidden = false;
+        }
       });
     };
     bindFieldLabels(el);
@@ -828,9 +845,9 @@
             <div class="field"><label>U-DISE Code</label><input id="su-dise" class="input mono" placeholder="19170100101" ${driveLinked ? '' : 'disabled'} /></div>
           </div>
           <div style="border-top:1px solid var(--soil-stroke);padding-top:12px;" class="grid-3">
-            <div class="field"><label>Admin full name *</label><input id="su-aname" class="input" required placeholder="System Administrator" ${driveLinked ? '' : 'disabled'} /></div>
-            <div class="field"><label>Admin username *</label><input id="su-auser" class="input mono" required minlength="3" placeholder="admin" ${driveLinked ? '' : 'disabled'} /></div>
-            <div class="field"><label>Admin password (min 8 chars) *</label><input id="su-apass" class="input" type="password" required minlength="8" ${driveLinked ? '' : 'disabled'} /></div>
+            <div class="field"><label>Admin full name *</label><input id="su-aname" class="input" required autocomplete="name" placeholder="System Administrator" ${driveLinked ? '' : 'disabled'} /></div>
+            <div class="field"><label>Admin username *</label><input id="su-auser" class="input mono" required autocomplete="off" minlength="3" placeholder="admin" ${driveLinked ? '' : 'disabled'} /></div>
+            <div class="field"><label>Admin password (min 8 chars) *</label><input id="su-apass" class="input" type="password" required autocomplete="new-password" minlength="8" ${driveLinked ? '' : 'disabled'} /></div>
           </div>
           <div class="row-wrap" id="su-posts-row">
             ${DEFAULT_POSTS_PREVIEW.map((p) => `<span class="chip ${p.name === 'Admin' ? 'chip--soil' : 'chip--sand'}">${esc(p.name)}${p.badge ? ' · ' + esc(p.badge) : ''}</span>`).join('')}
@@ -938,7 +955,24 @@
           await loadWorkspaceData();
           toast('School initialized in Google Drive.', 'ok');
           render();
-        } catch (ex) { err.textContent = ex.message; err.hidden = false; }
+        } catch (ex) {
+          // If network/server hiccup occurred right after DB/Drive write, verify real status before trapping user.
+          if (!ex.status && state.schoolCode) {
+            try {
+              const chk = await api(`/api/setup/status?school_code=${encodeURIComponent(state.schoolCode)}`);
+              if (chk && chk.setup_required === false) {
+                state.setupToken = '';
+                try { sessionStorage.removeItem('wbs_setup_token'); } catch (_) {}
+                state.setupRequired = false;
+                state.authMode = 'login';
+                toast('School setup finished — sign in with your new Admin account.', 'ok');
+                render();
+                return;
+              }
+            } catch (_) {}
+          }
+          err.textContent = ex.message; err.hidden = false;
+        }
       });
     };
     bindFieldLabels(el);

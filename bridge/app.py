@@ -255,26 +255,43 @@ app.add_middleware(
 )
 
 
+def _attach_cors_and_security(resp: JSONResponse, request: Request) -> JSONResponse:
+    origin = request.headers.get("origin", "").strip().rstrip("/")
+    if origin in ALLOWED_ORIGINS:
+        resp.headers["Access-Control-Allow-Origin"] = origin
+        resp.headers["Vary"] = "Origin"
+    resp.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive, nosnippet, noimageindex"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+    resp.headers["Pragma"] = "no-cache"
+    resp.headers["Expires"] = "0"
+    return resp
+
+
 @app.exception_handler(StorageNotConfiguredError)
 async def storage_unconfigured_handler(request: Request, exc: StorageNotConfiguredError):
-    return JSONResponse(status_code=503, content={"status": "drive_required", "error": str(exc)})
+    return _attach_cors_and_security(JSONResponse(status_code=503, content={"status": "drive_required", "error": str(exc)}), request)
 
 
 @app.exception_handler(RegistryNotConfiguredError)
 async def registry_unconfigured_handler(request: Request, exc: RegistryNotConfiguredError):
-    return JSONResponse(status_code=503, content={"status": "registry_required", "error": str(exc)})
+    return _attach_cors_and_security(JSONResponse(status_code=503, content={"status": "registry_required", "error": str(exc)}), request)
 
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    return JSONResponse(status_code=500, content={"status": "error", "error": "Internal server error."})
+    import traceback
+    print(f"Unhandled error on {request.method} {request.url.path}:\n{traceback.format_exc()}", flush=True)
+    return _attach_cors_and_security(JSONResponse(status_code=500, content={"status": "error", "error": "Internal server error."}), request)
 
 
 @app.middleware("http")
 async def security_and_lifecycle_middleware(request: Request, call_next):
     ip = _client_ip(request)
     path = request.url.path
-    origin = request.headers.get("origin", "").strip().rstrip("/")
     try:
         if path.startswith("/api/auth/login") or path.startswith("/api/student/auth/login"):
             _check_rate_limit(f"login:{ip}", max_hits=10, window_sec=60)
@@ -283,16 +300,14 @@ async def security_and_lifecycle_middleware(request: Request, call_next):
         elif path.startswith("/api/"):
             _check_rate_limit(f"api:{ip}", max_hits=150, window_sec=60)
     except HTTPException as rl_exc:
-        resp = JSONResponse(status_code=rl_exc.status_code, content={"status": "error", "detail": rl_exc.detail})
-        if origin in ALLOWED_ORIGINS:
-            resp.headers["Access-Control-Allow-Origin"] = origin
-            resp.headers["Vary"] = "Origin"
-        resp.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive, nosnippet, noimageindex"
-        resp.headers["X-Content-Type-Options"] = "nosniff"
-        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
-        return resp
+        return _attach_cors_and_security(JSONResponse(status_code=rl_exc.status_code, content={"status": "error", "detail": rl_exc.detail}), request)
 
-    response = await call_next(request)
+    try:
+        response = await call_next(request)
+    except Exception:
+        import traceback
+        print(f"Unhandled middleware error on {request.method} {path}:\n{traceback.format_exc()}", flush=True)
+        return _attach_cors_and_security(JSONResponse(status_code=500, content={"status": "error", "error": "Internal server error."}), request)
     response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive, nosnippet, noimageindex"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
