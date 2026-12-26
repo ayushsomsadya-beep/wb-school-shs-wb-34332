@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex, nofollow, noarchive, nosnippet, noimageindex" />
+  <meta name="referrer" content="no-referrer" />
+  <meta name="theme-color" content="#1E2A27" />
+  <title>Privacy Policy — WB School AI Manager</title>
+  <link rel="icon" type="image/png" href="./icons/icon-192.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Urbanist:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./css/tokens.css" />
+  <link rel="stylesheet" href="./css/app.css" />
+</head>
+<body>
+  <main class="auth-screen">
+    <div class="auth-box auth-box--wide stack-md">
+      <div class="row-between">
+        <a class="brand-wordmark" href="./">wb school ai</a>
+        <div class="row-wrap">
+          <a class="btn btn--sm btn--outline" href="./">Staff sign in</a>
+          <a class="btn btn--sm btn--outline" href="./student/">Student portal</a>
+        </div>
+      </div>
+
+      <article class="surface surface-paper stack-md">
+        <header class="stack-xs">
+          <h1 style="font-size:28px;font-weight:500;line-height:1.15;color:var(--soil);">Privacy policy</h1>
+          <p style="font-size:13px;color:var(--soil-soft);">Last updated 26 December 2026</p>
+        </header>
+
+        <section class="stack-xs">
+          <h2 style="font-size:16px;font-weight:600;color:var(--soil);">What this app does</h2>
+          <p style="font-size:14px;color:var(--soil);line-height:1.6;">
+            WB School AI Manager is a private school management workspace and read-only student portal for West Bengal schools.
+            Each school connects its own Google account so that school records remain inside that school's own Google Drive.
+          </p>
+        </section>
+
+        <section class="stack-xs">
+          <h2 style="font-size:16px;font-weight:600;color:var(--soil);">Google account permissions</h2>
+          <p style="font-size:14px;color:var(--soil);line-height:1.6;">
+            When a school administrator connects Google Drive, the app requests only three permissions:
+            <span class="mono">openid</span>, <span class="mono">email</span>, and <span class="mono">drive.file</span>.
+            The <span class="mono">drive.file</span> permission limits access strictly to files and folders created by this app inside
+            <span class="mono">WB_School_AI/</span>. The app cannot read, modify, or delete any other file in your Google Drive.
+          </p>
+        </section>
+
+        <section class="stack-xs">
+          <h2 style="font-size:16px;font-weight:600;color:var(--soil);">Where data is stored</h2>
+          <ul style="display:flex;flex-direction:column;gap:8px;padding-left:20px;list-style:disc;font-size:14px;color:var(--soil);line-height:1.55;">
+            <li><strong>School records:</strong> databases, teacher photos, PDF notices, report cards, class diary entries, student-teacher chats, and yearly archives are stored only inside each school's own Google Drive folder.</li>
+            <li><strong>School directory:</strong> the routing registry stores only the School Code, school name, linked Google email address, and an AES-256-GCM encrypted Google Drive token so the server can reach the right Drive folder.</li>
+            <li><strong>Temporary server memory:</strong> the backend server stores no permanent school records. Working database copies are cleared automatically after idle periods and on shutdown.</li>
+            <li><strong>Browser storage:</strong> login tokens stay only in tab-scoped <span class="mono">sessionStorage</span> and clear when the tab closes. The app uses no advertising cookies, no analytics trackers, and no <span class="mono">localStorage</span>.</li>
+            <li><strong>Mid-Day Meal photos:</strong> optional meal photos are kept for 7 days only. Older images are permanently deleted from both the database and Google Drive.</li>
+          </ul>
+        </section>
+
+        <section class="stack-xs">
+          <h2 style="font-size:16px;font-weight:600;color:var(--soil);">Isolation and access control</h2>
+          <p style="font-size:14px;color:var(--soil);line-height:1.6;">
+            Each school uses its own Google Drive folder and signing key, so schools cannot access one another's data.
+            Within a school, role-based checks restrict student credentials, guardian phone numbers, remarks, private chats, and official PDFs to authorized staff.
+            Student chats are strictly one-to-one with assigned class teachers.
+          </p>
+        </section>
+
+        <section class="stack-xs">
+          <h2 style="font-size:16px;font-weight:600;color:var(--soil);">Google API limited use</h2>
+          <p style="font-size:14px;color:var(--soil);line-height:1.6;">
+            Use and transfer of information received from Google APIs adheres to the Google API Services User Data Policy, including the Limited Use requirements.
+            Data is never sold, shared with advertisers, or used to train machine learning models.
+          </p>
+        </section>
+
+        <section class="stack-xs">
+          <h2 style="font-size:16px;font-weight:600;color:var(--soil);">Revoking access and deletion</h2>
+          <p style="font-size:14px;color:var(--soil);line-height:1.6;">
+            A school administrator may revoke Google Drive access at any time from Google Account security settings or delete the
+            <span class="mono">WB_School_AI</span> folder directly in Google Drive.
+          </p>
+        </section>
+
+        <section class="stack-xs" style="border-top:1px solid var(--soil-stroke);padding-top:16px;">
+          <h2 style="font-size:16px;font-weight:600;color:var(--soil);">Contact</h2>
+          <p style="font-size:14px;color:var(--soil);line-height:1.6;">
+            For privacy questions or data removal requests, email <span class="mono">universal.ayush@outlook.com</span>.
+          </p>
+        </section>
+      </article>
+    </div>
+  </main>
+</body>
+</html>

@@ -1,23 +1,24 @@
 # WB School AI Manager — Your Confirmed Choices Checklist
 
-> **Status:** ✅ **ALL 24 DECISIONS LOCKED (Zero Assumptions)**  
+> **Status:** ✅ **ALL 46 DECISIONS LOCKED (Zero Assumptions)**  
 > Root-level single source of truth recording every option you selected.
 
 ---
 
 ## Core Architecture & Hosting (₹0 / $0 Forever)
 - **Website Link (Fixed Forever):** `https://ayushsomsadya-beep.github.io/wb-school-shs-wb-34332/` (GitHub Pages from `main` → `/docs`, HTTPS enforced)
-- **Bridge Backend (Fixed Forever):** `https://wb-school-bridge.onrender.com` (Render Free, Docker, `BRIDGE_SECRET`, CORS locked to `https://ayushsomsadya-beep.github.io`)
-- **AI Brain & Compute:** Your Google Colab (**CPU works — no T4 GPU required!**) using **API-key AI only** (**Gemini Flash**, **Groq**, **OpenRouter**, or any OpenAI-compatible provider key stored safely in Colab Secrets — **Ollama / local `qwen2.5:7b` download completely removed** for ~20s fast boot!)
-- **Live Wake-Up Status:** Website displays real-time **`% awakened` + ETA countdown** while Colab boots (`Run All` each morning)
-- **Data Storage:** School's Google Drive (`My Drive/WB_School_AI/sessions/<session_year>/`) — testing used your personal Gmail/Drive; production uses the school's Gmail/Drive on Colab
+- **Multi-School Auto-Awake Backend (Fixed Forever):** `https://wb-school-bridge.onrender.com` (Render Free, Docker, **only small Python scripts — ZERO persistent data stored on Render!** Auto-wakes on first visit in ~50s, sleeps after 15 min idle, ₹0 / no credit card)
+- **Multi-School Encrypted Registry:** **Turso Free** (`5 GB`, `500M` reads/mo, `10M` writes/mo, **no credit card, never pauses**) storing **ONLY** `school_code`, `school_name`, `drive_email`, and **AES-256-GCM encrypted** Google Drive refresh tokens (`TENANT_MASTER_KEY` on Render; zero `RENDER_API_KEY`!)
+- **AI Engine (API-Key Only):** **Gemini Flash**, **Groq**, **OpenRouter**, or any OpenAI-compatible provider key stored safely in **Render Environment Variables** (zero local LLM / zero Ollama; Colab v2 archived in `archive/colab-v2/`)
+- **Live Wake-Up Status:** Website automatically wakes Render and handles `502`/`503` wake states (`Waking Render Server…` → `Multi-School Server Ready`)
+- **Data Storage (100% Each School's Own Google Drive):** `My Drive/WB_School_AI/sessions/<session_year>/{db,photos,pdfs}` + unique per-school `.jwt_secret` — Render isolates temp DBs by `school_code` and wipes automatically after 30s idle & on shutdown!
 - **UI Language:** **English only** (generated PDF notices still support Bengali Unicode text via `fonts-noto-core`)
 - **UI Design:** Exact **Loam o03** palette (`12/12` tokens), split-capsule arrow buttons (`.split-cta`), 5-slot motion grammar (`cubic-bezier` curves), zero gradients/blur/drop shadows
-- **Search Engine Blocking:** Full `noindex, nofollow, noarchive, nosnippet, noimageindex` meta tags, `robots.txt` blocking all search & AI crawlers, and `X-Robots-Tag` headers on both Render Bridge and Colab Brain
+- **Search Engine Blocking:** Full `noindex, nofollow, noarchive, nosnippet, noimageindex` meta tags, `robots.txt` blocking all search & AI crawlers, and `X-Robots-Tag` headers on the Render backend
 
 ---
 
-## Confirmed Answers (Q1 – Q24)
+## Confirmed Answers (Q1 – Q46)
 
 | # | Question | Your Confirmed Choice |
 |---|---|---|
@@ -45,13 +46,35 @@
 | **Q22** | Pending Students on Session Rollover | **Block `Complete Session`** (`409 Conflict` + disabled UI button) until **every active student** is marked `Promote`, `Retain`, or `Passed Out`. |
 | **Q23** | Manual Routine Subject Check | **Flexible:** `Admin`/`HM`/`TIC` may assign any non-Admin teacher to any subject in the manual grid (live teacher clash guard remains enforced). |
 | **Q24** | Unwanted / Legacy Cleanup | **Deleted:** removed legacy v1 `wb_school_ai_colab.ipynb` & `wb_school_ai_colab_blueprint.md`, removed redundant Render `/api/cloud/chat` + Gemini/Groq fallback keys from `bridge/app.py` & `bridge/render.yaml`, and removed the Render Draft-Only dropdown from `docs/js/app.js`. |
+| **Q25** | Auto-Awake Backend (No Colab) & Zero Render Data Storage | **Option A Selected:** Set aside Colab v2 in `archive/colab-v2/` and merged the small Python backend scripts directly into **Render Free** (`bridge/`) for **true auto-awake (₹0, no card)**. **Strict rule:** *nothing* is stored permanently on Render except the small scripts. |
+| **Q26** | No Broad `RENDER_API_KEY` | **Option B (Maximum Safety):** Zero account-wide `RENDER_API_KEY` stored on Render. |
+| **Q27** | Multi-School SaaS Architecture | **Turso Free + AES-256-GCM encrypted tenant registry:** multiple schools share this one link; **teachers sign in with `School Code + Username + Password`** (or `...?school=CODE`). Each school's Drive refresh token is AES-256-GCM encrypted in Turso; **100% of each school's DB, photos, PDFs, archives & `.jwt_secret` stay strictly inside that school's own Google Drive.** |
+| **Q28** | Native `window.confirm()` Popups | Replaced all 4 browser `window.confirm()` popups with custom **Loam o03** `openConfirmModal()` *(pending final glance)*. |
+| **Q29** | All 13 Audited Bugs & Security Fixes | Fixed: single-use 60s OAuth ticket (no JWT in URL), per-school `db_op_lock()`, `asyncio.to_thread()` in OAuth callback, atomic single-upload `api_add_teacher`, safe rollover ordering (`upload_new_session_db` before `SESSION_CLOSED`), strict `TENANT_MASTER_KEY`, IST helpers across all 15 sites, single-upload audit batching, PDF photo cache, `photo_uploaded` fix, cold-start `502`/`503` wake handling, `setup-form` `withBusy()` lock, `#su-cp` label, unused `quote` import removed. |
+| **Q30** | Archived Teacher in Existing Routine Cells | Existing manual routine slots remain intact and display **`(Archived)`** warning style so Admin knows to reassign *(never silently deletes timetable history)*. |
+| **Q31** | Student Password Changes | **Option B:** Strictly **Class Teacher (CT) only** can change/reset student passwords *(students cannot change their own passwords)*. |
+| **Q32** | Who Sees Student Credentials in Students List | **Option B:** Strictly that section's **own CT + Admin / HM / TIC** *(AES-256-GCM encrypted in DB, `bcrypt`-hashed for login; hidden from other teachers & SI/DI)*. |
+| **Q33** | Student Portal Menu Items | **Class Diary (CW/HW)** + **1-to-1 Teacher Chat** + **MDM Photos** + **Own Attendance** + **Class Timetable** + **School Notices** *(Report Cards excluded)*. |
+| **Q34** | Diary Homework Submissions | **Option A:** **Read-only Diary** — teachers post CW/HW (+ optional attachment); **zero student uploads**. |
+| **Q35** | 1-to-1 Student ↔ Teacher Chat Rules | **`1A`:** Only own class subject teachers + own CT · **`2A`:** Text only · **`3A`:** Admin/HM/TIC get logged read-only child-safety oversight. |
+| **Q36** | Mid-Day Meal (MDM) Photo Sharing | **Option A:** `MDM In-Charge` + `Admin/HM/TIC` upload auto-compressed crisp **WebP** photos (max 1280px, smallest size); viewable by SI/DI, Head roles, Teachers & Students/Parents. |
+| **Q37** | SI & DI Read-Only Access | **Option A:** Per-school read-only `SI` / `DI` logins created by Admin (sign in with `School Code + Username + Password`). Read-only: MDM logs + photos, Attendance %, counts, Class Diary, Notices, Archives. Strictly hidden: guardian phones, student credentials & private chats. |
+| **Q38** | Student Portal Location | **Option A:** Separate clean page inside the same GitHub Pages site (`docs/student/`) using the exact same **Loam o03** flat color theme & backend. |
+| **Q39** | SI & DI Access to Student Remarks | **Option A:** **Blocked (`403`)** — internal teacher student remarks stay private to school staff only. |
+| **Q40** | Teachers Viewing Other Classes' Diary | **Option A:** **Yes, read-only** — teachers can read other classes' diaries to coordinate homework load (posting remains strictly own subjects / own CT section). |
+| **Q41** | Unfinished School-Code Reservation Window | **Option A:** **15 minutes** — after Step 1 Drive OAuth, an unfinished `school_code` stays locked for 15 minutes and requires a signed `setup_token` (in URL `#fragment`) to complete Step 2 Admin setup. |
+| **Q42** | Teacher Phone Numbers on Invigilation Roster PDF | **Option A:** **Hide** teacher personal phone numbers on `export_invigilation_roster_pdf` unless exported by `Admin` / `HM` / `TIC` (server-enforced; `Exam Secretary` cannot override via API or AI). |
+| **Q43** | Monthly MDM Summary RBAC & 7-Day MDM Photo Auto-Delete | **Option A (Optional module):** `get_monthly_mdm_summary` restricted to `Admin` / `HM` / `TIC` / `MDM In-Charge` (+ `SI`/`DI` read-only via Inspector Overview; unrelated teachers blocked `403`). **MDM Photos:** show **today & past 7 days only**; any photo older than 7 days is automatically **permanently deleted** from both SQLite and Google Drive. |
+| **Q44** | AI Chat Rate Limit & Marks Entry Form | **Option A:** **`12/min` per-user** rate limit on `/api/ai/chat` + upgraded **roll-number student table** for Marks Entry (keeping optional *Quick JSON Paste* toggle). |
+| **Q45** | Student Edit, Archive/TC & Restore UI | **Option A:** Add `Edit`, `Archive / TC` (confirm modal; disables student login immediately), and `Restore` controls in `Classes & Students` for `Admin` / `HM` / `TIC`. |
+| **Q46** | Archived Diary & Chats Viewer | **Option A:** Expose read-only **`DIARY`** (`Admin`/`HM`/`TIC` + `SI`/`DI`) and **`CHATS`** (`Admin`/`HM`/`TIC` only, audit-logged as `ARCHIVE_CHAT_SAFETY_VIEW`; `403` for `SI`/`DI`) in `Sessions & Archive`. |
 
 ---
 
 ## Additional Core Requirements Locked
 - **Supreme `Admin` Post** above `HM` and `TIC` — can edit, reset credentials, disable, or remove **any** post, user, or teacher account (**including `HM` and `TIC`**).
 - **Mandatory personal account** for every teacher (`login_username` + `bcrypt`-hashed `login_password`), with **subjects displayed beside each teacher**.
-- **Default Posts:** `Admin`, `HM`, `TIC`, `Assistant Teacher`, `Para-Teacher`, `Exam Secretary`, `MDM In-Charge`, `Clerk` + **`+ Create Custom Post`**.
+- **Default Posts:** `Admin`, `HM`, `TIC`, `Assistant Teacher`, `Para-Teacher`, `Exam Secretary`, `MDM In-Charge`, `Clerk`, `SI` (read-only), `DI` (read-only) + **`+ Create Custom Post`**.
 - **Dedicated Students Record Directory** organized by **Class → Section**.
 - **Complete Silent Audit Log** of every database change & login — visible **exclusively** to `Admin`, `HM`, and `TIC` (`403 Forbidden` for all others).
-- **Previous Session Archives** on Google Drive — accessible **exclusively** to `Admin`, `HM`, and `TIC` (read-only).
+- **Previous Session Archives** on Google Drive — accessible to `Admin`, `HM`, and `TIC` (read-only), and limited read-only oversight (`teachers`, `students`, `mdm`, `notice_`/`routine_` PDFs only — no `audit`, no private PDFs) for `SI` / `DI` (Q37=A).

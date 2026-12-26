@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate, private" />
+  <meta http-equiv="Pragma" content="no-cache" />
+  <meta http-equiv="Expires" content="0" />
+  <meta name="robots" content="noindex, nofollow, noarchive, nosnippet, noimageindex" />
+  <meta name="googlebot" content="noindex, nofollow, noarchive, nosnippet, noimageindex" />
+  <meta name="referrer" content="no-referrer" />
+  <meta name="theme-color" content="#1E2A27" />
+  <title>WB School · Student &amp; Parent Portal</title>
+  <link rel="icon" type="image/png" href="../icons/icon-192.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Noto+Sans+Bengali:wght@400;500;600;700&family=Urbanist:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="../css/tokens.css" />
+  <link rel="stylesheet" href="../css/app.css" />
+  <link rel="stylesheet" href="./student.css" />
+</head>
+<body>
+  <noscript>
+    <div style="padding:24px;background:#1E2A27;color:#EEEBE4;font-family:sans-serif;text-align:center;">
+      JavaScript is required to run the Student &amp; Parent Portal.
+    </div>
+  </noscript>
+
+  <main id="st-auth" class="auth-screen"></main>
+
+  <div id="st-shell" class="app-shell" hidden>
+    <div id="st-scrim" class="scrim"></div>
+    <aside class="sidebar-host" aria-label="Student navigation">
+      <div id="st-sidebar" class="sidebar"></div>
+    </aside>
+    <div class="main-col">
+      <div class="topbar-wrap">
+        <header id="st-topbar" class="topbar"></header>
+      </div>
+      <main id="st-main" class="app-main" tabindex="-1"></main>
+      <footer id="st-footer" class="sub-footer"></footer>
+    </div>
+  </div>
+
+  <div id="toast-host" class="toast-host" aria-live="polite"></div>
+
+  <script src="../config.js"></script>
+  <script src="./student.js"></script>
+</body>
+</html>

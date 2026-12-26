@@ -1,0 +1,251 @@
+/* Student & Parent Portal — Exact Loam o03 Flat Layout matching Diary & Chat reference structure */
+.pill-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px;
+  border-radius: 9999px;
+  border: 1px solid var(--soil-stroke);
+  background: var(--paper);
+  color: var(--soil);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  min-height: 32px;
+  transition: background-color var(--dur-colour) var(--ease-ui), color var(--dur-colour) var(--ease-ui);
+}
+.filter-pill.is-active {
+  background: var(--soil);
+  color: var(--paper);
+  border-color: var(--soil);
+}
+.filter-pill .sub-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.diary-date-hdr {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0;
+  color: var(--bone-soft);
+  padding: 8px 4px 4px;
+}
+.diary-card {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+  background: var(--paper);
+  color: var(--soil);
+  border: 1px solid var(--soil-stroke);
+  border-radius: var(--r-inner);
+  padding: 16px 20px;
+}
+.diary-badge {
+  width: 44px;
+  height: 44px;
+  border-radius: var(--r-badge);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 600;
+  font-size: 14px;
+  letter-spacing: 0;
+  flex-shrink: 0;
+  border: 1px solid var(--soil-stroke);
+}
+.diary-card-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.diary-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
+  font-size: 12px;
+  color: var(--soil-soft);
+  border-top: 1px solid var(--soil-stroke);
+  padding-top: 8px;
+  margin-top: 4px;
+}
+.diary-meta-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.chat-split {
+  display: grid;
+  grid-template-columns: 288px minmax(0, 1fr);
+  gap: 16px;
+  min-height: 520px;
+}
+.chat-roster {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 560px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.staff-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  text-align: left;
+  padding: 12px;
+  border-radius: var(--r-inner);
+  background: var(--paper);
+  color: var(--soil);
+  border: 1px solid var(--soil-stroke);
+  cursor: pointer;
+  transition: background-color var(--dur-colour) var(--ease-ui), border-color var(--dur-colour) var(--ease-ui);
+}
+.staff-item.is-active {
+  background: var(--chartreuse);
+  border-color: var(--soil);
+}
+.staff-avatar {
+  width: 36px;
+  height: 36px;
+  border-radius: var(--r-badge);
+  background: var(--moss);
+  color: var(--paper);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 600;
+  font-size: 13px;
+  flex-shrink: 0;
+}
+.staff-item.is-active .staff-avatar {
+  background: var(--soil);
+  color: var(--chartreuse);
+}
+.chat-pane {
+  display: flex;
+  flex-direction: column;
+  background: var(--paper);
+  color: var(--soil);
+  border: 1px solid var(--soil-stroke);
+  border-radius: var(--r-card);
+  overflow: hidden;
+  min-height: 520px;
+}
+.chat-pane-hdr {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  background: var(--sand);
+  border-bottom: 1px solid var(--soil-stroke);
+}
+.chat-stream {
+  flex: 1;
+  padding: 16px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 412px;
+}
+.chat-bubble {
+  max-width: 78%;
+  padding: 12px 16px;
+  border-radius: var(--r-inner);
+  border: 1px solid var(--soil-stroke);
+  font-size: 13.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.chat-bubble--me {
+  align-self: flex-end;
+  background: var(--moss);
+  color: var(--paper);
+  border-color: var(--moss);
+}
+.chat-bubble--them {
+  align-self: flex-start;
+  background: var(--sand);
+  color: var(--soil);
+}
+.chat-bubble-time {
+  font-size: 11px;
+  opacity: 0.72;
+  margin-top: 4px;
+  font-family: var(--font-mono);
+}
+.chat-composer {
+  display: flex;
+  gap: 8px;
+  padding: 12px 16px;
+  background: var(--sand);
+  border-top: 1px solid var(--soil-stroke);
+}
+.mdm-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(228px, 1fr));
+  gap: 16px;
+}
+.mdm-card {
+  background: var(--paper);
+  color: var(--soil);
+  border: 1px solid var(--soil-stroke);
+  border-radius: var(--r-inner);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.mdm-card img {
+  width: 100%;
+  height: 168px;
+  object-fit: cover;
+  display: block;
+  background: var(--sand);
+}
+.mdm-card-cap {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+}
+.st-profile-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px 4px 4px;
+  border-radius: 9999px;
+  background: var(--sand);
+  border: 1px solid var(--soil-stroke);
+  color: var(--soil);
+  font-size: 12.5px;
+}
+@media (max-width: 860px) {
+  .chat-split {
+    grid-template-columns: 1fr;
+  }
+  .chat-roster {
+    max-height: 200px;
+  }
+  .diary-card {
+    flex-direction: column;
+    gap: 12px;
+  }
+  .filter-pill {
+    min-height: 44px;
+    padding: 8px 16px;
+  }
+}
