@@ -12,7 +12,12 @@
   const SUB_COLORS = ['#D4E07D', '#DD7339', '#C4AEF0', '#E0E0D6', '#EEEBE4'];
   const DIARY_TYPES = ['All', 'Homework', 'Classwork', 'Assignment', 'Project', 'General Diary', 'Activity'];
 
-  try { localStorage.clear(); } catch (_) {}
+  // Clean up any legacy localStorage keys while preserving theme preference ONLY (wbs_theme)
+  try {
+    Object.keys(localStorage).forEach((k) => {
+      if (k !== 'wbs_theme') localStorage.removeItem(k);
+    });
+  } catch (_) {}
 
   const urlSchool = normalizeCode(new URLSearchParams(window.location.search).get('school') || '');
   if (urlSchool) sessionStorage.setItem('wbs_st_school', urlSchool);

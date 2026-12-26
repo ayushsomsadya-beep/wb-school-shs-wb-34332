@@ -27,8 +27,12 @@
   const ICO_CHECK = '<span class="ico ico--sm" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span>';
   const ICO_CLIP = '<span class="ico ico--sm" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></span>';
 
-  // Clean up any legacy localStorage keys (strict Q9 compliance!)
-  try { localStorage.clear(); } catch (_) {}
+  // Clean up any legacy localStorage keys while preserving theme preference ONLY (wbs_theme)
+  try {
+    Object.keys(localStorage).forEach((k) => {
+      if (k !== 'wbs_theme') localStorage.removeItem(k);
+    });
+  } catch (_) {}
 
   const state = {
     token: sessionStorage.getItem('wbs_token') || '', // Tab-only token (Q9: Option B)
