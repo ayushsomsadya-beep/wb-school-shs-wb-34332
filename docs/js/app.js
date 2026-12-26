@@ -713,7 +713,7 @@
     el.innerHTML = `
       <div class="auth-box stack-md">
         <div class="row-between">
-          <div class="brand-wordmark">wb school ai</div>
+          <div class="brand-lockup"><img class="brand-mark" src="./icons/logo-mark.png" alt="School Manager logo" /><div class="brand-wordmark">wb school ai</div></div>
           <span class="chip chip--lilac">Private workspace</span>
         </div>
         <div id="auth-wake-slot" role="status" aria-live="polite">${wakeBarHtml()}</div>
@@ -732,6 +732,7 @@
               <div class="row-wrap">
                 <button type="button" id="go-register-btn" class="btn btn--sm btn--outline">+ Register a new school</button>
                 <a class="btn btn--sm btn--outline" href="./student/${state.schoolCode ? `?school=${encodeURIComponent(state.schoolCode)}` : ''}">Student portal →</a>
+                <a class="btn btn--sm btn--outline" href="./privacy.html">Privacy policy</a>
               </div>
             </div>
           </form>
@@ -801,9 +802,10 @@
     el.innerHTML = `
       <div class="auth-box auth-box--wide stack-md">
         <div class="row-between" style="flex-wrap:wrap;gap:8px;">
-          <div class="brand-wordmark">wb school ai</div>
+          <div class="brand-lockup"><img class="brand-mark" src="./icons/logo-mark.png" alt="School Manager logo" /><div class="brand-wordmark">wb school ai</div></div>
           <div class="row-wrap">
             <span class="chip chip--chartreuse">Register School · Admin Only</span>
+            <a class="btn btn--sm btn--outline" href="./privacy.html">Privacy policy</a>
             <button type="button" id="back-login-btn" class="btn btn--sm btn--outline">← Back to Sign In</button>
           </div>
         </div>
@@ -1012,7 +1014,7 @@
     const initials = (state.user.full_name || 'U').split(' ').map((w) => w[0]).join('').slice(0, 2).toUpperCase();
     document.getElementById('sidebar').innerHTML = `
       <div class="row-between" style="padding:0 4px;">
-        <div class="brand-wordmark">wb school ai</div>
+        <div class="brand-lockup"><img class="brand-mark brand-mark--sm" src="./icons/logo-mark.png" alt="School Manager logo" /><div class="brand-wordmark">wb school ai</div></div>
         <span class="chip chip--lilac">${esc(state.currentSession)}</span>
       </div>
       <div class="org-card">
@@ -1084,7 +1086,10 @@
   function renderFooter() {
     document.getElementById('sub-footer').innerHTML = `
       <span>${esc((state.school && state.school.name) || 'WB School')} · Session ${esc(state.currentSession)}</span>
-      <span class="mono" style="font-size:11px;">Private school portal · Single-device session</span>`;
+      <span class="row-wrap" style="gap:14px;">
+        <a class="footer-link" href="./privacy.html">Privacy policy</a>
+        <span class="mono" style="font-size:11px;">Private school portal · Single-device session</span>
+      </span>`;
   }
 
   function renderMain() {
@@ -2613,14 +2618,63 @@
   // ==========================================================================
   function renderPdfs(main) {
     main.innerHTML = `
-      <div class="surface surface-moss stack-sm">
-        <div class="row-between"><h1 style="font-size:22px;font-weight:600;color:var(--paper);">PDF Archive (Session ${esc(state.currentSession)})</h1><button type="button" id="pdf-ref" class="btn btn--sm btn--chartreuse">Refresh</button></div>
-        <div class="table-wrap"><table class="data-table"><thead><tr><th>Filename</th><th>Size</th><th>Modified</th><th>Download</th></tr></thead><tbody>
-          ${state.pdfs.length === 0 ? '<tr><td colspan="4" style="color:var(--bone-soft);">No PDFs yet.</td></tr>' : state.pdfs.map((p) => `<tr><td class="mono">${esc(p.filename)}</td><td>${esc(p.size_kb)} KB</td><td class="mono">${esc(p.modified)}</td><td><button type="button" class="btn btn--sm btn--chartreuse" data-dl="${esc(p.filename)}">Download</button></td></tr>`).join('')}
-        </tbody></table></div>
+      <div class="stack-md">
+        <div class="surface surface-moss stack-sm">
+          <div class="row-between"><h1 style="font-size:22px;font-weight:600;color:var(--paper);">PDF Archive (Session ${esc(state.currentSession)})</h1><button type="button" id="pdf-ref" class="btn btn--sm btn--chartreuse">Refresh</button></div>
+          <p style="font-size:12.5px;color:var(--bone-soft);">Click any row or <strong>View</strong> to read it right here without downloading.</p>
+          <div class="table-wrap"><table class="data-table"><thead><tr><th>Filename</th><th>Size</th><th>Modified</th><th>Action</th></tr></thead><tbody>
+            ${state.pdfs.length === 0 ? '<tr><td colspan="4" style="color:var(--bone-soft);">No PDFs yet.</td></tr>' : state.pdfs.map((p) => `<tr class="pdf-row-btn" data-pview="${esc(p.filename)}"><td class="mono">${esc(p.filename)}</td><td>${esc(p.size_kb)} KB</td><td class="mono">${esc(p.modified)}</td><td><div class="row-wrap" style="flex-wrap:nowrap;"><button type="button" class="btn btn--sm btn--chartreuse" data-pview="${esc(p.filename)}">View</button><button type="button" class="btn btn--sm btn--outline" data-dl="${esc(p.filename)}">Download</button></div></td></tr>`).join('')}
+          </tbody></table></div>
+        </div>
+        <div id="pdf-viewer-slot"></div>
       </div>`;
+    const slot = document.getElementById('pdf-viewer-slot');
+    let activeBlob = null;
+    async function openInlinePdf(filename) {
+      if (!slot || !filename) return;
+      slot.innerHTML = `<div class="pdf-viewer-card"><div style="font-size:13px;color:var(--bone-soft);">Loading ${esc(filename)}…</div></div>`;
+      try {
+        const resp = await fetch(`${BRIDGE_URL}/api/pdfs/download/${encodeURIComponent(filename)}`, {
+          cache: 'no-store',
+          headers: state.token ? { Authorization: `Bearer ${state.token}` } : {},
+        });
+        if (!resp.ok) throw new Error(`Could not load PDF (${resp.status})`);
+        if (activeBlob) { try { URL.revokeObjectURL(activeBlob); } catch (_) {} activeBlob = null; }
+        const blob = new Blob([await resp.arrayBuffer()], { type: 'application/pdf' });
+        const url = URL.createObjectURL(blob);
+        activeBlob = url;
+        state.staffBlobUrls.push(url);
+        slot.innerHTML = `
+          <div class="pdf-viewer-card">
+            <div class="row-between" style="flex-wrap:wrap;gap:8px;">
+              <strong class="mono" style="font-size:13px;color:var(--paper);">${esc(filename)}</strong>
+              <div class="row-wrap">
+                <a class="btn btn--sm btn--outline" href="${url}" target="_blank" rel="noopener">Open in tab</a>
+                <button type="button" class="btn btn--sm btn--chartreuse" id="pv-dl">Download</button>
+                <button type="button" class="btn btn--sm btn--outline" id="pv-close">Close</button>
+              </div>
+            </div>
+            <iframe class="pdf-viewer-frame" src="${url}#toolbar=1&navpanes=0" title="${esc(filename)}"></iframe>
+          </div>`;
+        document.getElementById('pv-dl').onclick = () => downloadPdf(filename);
+        document.getElementById('pv-close').onclick = () => {
+          slot.innerHTML = '';
+          if (activeBlob) { try { URL.revokeObjectURL(activeBlob); } catch (_) {} activeBlob = null; }
+        };
+        slot.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      } catch (ex) {
+        slot.innerHTML = `<div class="notice-box">${esc(ex.message)}</div>`;
+      }
+    }
     document.getElementById('pdf-ref').onclick = async () => { await loadWorkspaceData(); renderPdfs(main); };
-    main.querySelectorAll('[data-dl]').forEach((b) => { b.onclick = () => downloadPdf(b.dataset.dl); });
+    main.querySelectorAll('[data-pview]').forEach((el) => {
+      el.onclick = (e) => {
+        if (e.target.closest('[data-dl]')) return;
+        e.stopPropagation();
+        openInlinePdf(el.dataset.pview);
+      };
+    });
+    main.querySelectorAll('[data-dl]').forEach((b) => { b.onclick = (e) => { e.stopPropagation(); downloadPdf(b.dataset.dl); }; });
   }
 
   // ==========================================================================

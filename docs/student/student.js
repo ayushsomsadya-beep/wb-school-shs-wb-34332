@@ -219,7 +219,7 @@
     el.innerHTML = `
       <div class="auth-box stack-md">
         <div class="row-between">
-          <div class="brand-wordmark">wb school ai</div>
+          <div class="brand-lockup"><img class="brand-mark" src="../icons/logo-mark.png" alt="School Manager logo" /><div class="brand-wordmark">wb school ai</div></div>
           <span class="chip chip--lilac">Student &amp; Parent Portal</span>
         </div>
         <div id="st-wake-slot" role="status" aria-live="polite">${wakePillHtml()}</div>
@@ -235,7 +235,10 @@
             <div class="field"><label for="st-pw">Password</label><input id="st-pw" class="input" type="password" required autocomplete="current-password" placeholder="Enter password" /></div>
             <div class="row-between" style="flex-wrap:wrap;gap:10px;padding-top:4px;">
               ${splitCta('Sign In', 'chartreuse', `id="st-login-btn" type="submit" ${state.serverReady ? '' : 'disabled'}`)}
-              <a class="btn btn--sm btn--outline" href="../">Staff / Inspector Login →</a>
+              <div class="row-wrap">
+                <a class="btn btn--sm btn--outline" href="../privacy.html">Privacy policy</a>
+                <a class="btn btn--sm btn--outline" href="../">Staff / Inspector Login →</a>
+              </div>
             </div>
           </form>
         </div>
@@ -282,7 +285,7 @@
     ];
     document.getElementById('st-sidebar').innerHTML = `
       <div class="stack-sm">
-        <div class="brand-wordmark">wb school ai</div>
+        <div class="brand-lockup"><img class="brand-mark brand-mark--sm" src="../icons/logo-mark.png" alt="School Manager logo" /><div class="brand-wordmark">wb school ai</div></div>
         <div style="font-size:12px;color:var(--bone-soft);">Student &amp; Parent Portal</div>
       </div>
       <nav class="sidebar-nav" style="margin-top:18px;">
@@ -345,7 +348,10 @@
   function renderFooter() {
     document.getElementById('st-footer').innerHTML = `
       <span>${esc((state.school && state.school.name) || 'WB School')} · ${esc(state.schoolCode)} · Read-Only Privacy Enforced</span>
-      <span class="mono" style="font-size:11px;">Private student portal · Single-device session</span>`;
+      <span class="row-wrap" style="gap:14px;">
+        <a class="footer-link" href="../privacy.html">Privacy policy</a>
+        <span class="mono" style="font-size:11px;">Private student portal · Single-device session</span>
+      </span>`;
   }
 
   async function loadChat(tid) {
@@ -601,14 +607,70 @@
 
   function renderNotices(main) {
     main.innerHTML = `
-      <div class="surface surface-moss stack-sm">
-        <h1 style="font-size:22px;font-weight:600;color:var(--paper);">School Notices &amp; Circulars</h1>
-        <div class="table-wrap"><table class="data-table"><thead><tr><th>Notice</th><th>Size</th><th>Date</th><th>Action</th></tr></thead><tbody>
-          ${state.notices.length ? state.notices.map((n) => `<tr><td><strong>${esc(n.title || n.filename)}</strong><div class="mono" style="font-size:10.5px;opacity:0.65;">${esc(n.filename)}</div></td><td>${esc(n.size_kb)} KB</td><td class="mono">${esc(n.modified || '')}</td><td><button type="button" class="btn btn--sm btn--chartreuse" data-ndl="${esc(n.filename)}">Download</button></td></tr>`).join('') : '<tr><td colspan="4">No school notices published yet.</td></tr>'}
-        </tbody></table></div>
+      <div class="stack-md">
+        <div class="surface surface-moss stack-sm">
+          <h1 style="font-size:22px;font-weight:600;color:var(--paper);">School Notices &amp; Circulars</h1>
+          <p style="font-size:12.5px;color:var(--bone-soft);">Click any notice or <strong>View</strong> to read it right here — download is optional.</p>
+          <div class="table-wrap"><table class="data-table"><thead><tr><th>Notice</th><th>Size</th><th>Date</th><th>Action</th></tr></thead><tbody>
+            ${state.notices.length ? state.notices.map((n) => `<tr class="pdf-row-btn" data-nview="${esc(n.filename)}" data-ntitle="${esc(n.title || n.filename)}"><td><strong>${esc(n.title || n.filename)}</strong><div class="mono" style="font-size:10.5px;opacity:0.65;">${esc(n.filename)}</div></td><td>${esc(n.size_kb)} KB</td><td class="mono">${esc(n.modified || '')}</td><td><div class="row-wrap" style="flex-wrap:nowrap;"><button type="button" class="btn btn--sm btn--chartreuse" data-nview="${esc(n.filename)}" data-ntitle="${esc(n.title || n.filename)}">View</button><button type="button" class="btn btn--sm btn--outline" data-ndl="${esc(n.filename)}">Download</button></div></td></tr>`).join('') : '<tr><td colspan="4">No school notices published yet.</td></tr>'}
+          </tbody></table></div>
+        </div>
+        <div id="st-notice-viewer"></div>
       </div>`;
+    const slot = document.getElementById('st-notice-viewer');
+    let activeBlob = null;
+    async function openNoticeInline(filename, title) {
+      if (!slot || !filename) return;
+      slot.innerHTML = `<div class="pdf-viewer-card"><div style="font-size:13px;color:var(--bone-soft);">Loading ${esc(title || filename)}…</div></div>`;
+      try {
+        const resp = await fetch(`${BRIDGE_URL}/api/student/notices/download/${encodeURIComponent(filename)}`, {
+          headers: { Authorization: `Bearer ${state.token}` },
+          cache: 'no-store',
+        });
+        if (!resp.ok) throw new Error(`Could not load notice (${resp.status}).`);
+        if (activeBlob) { try { URL.revokeObjectURL(activeBlob); } catch (_) {} activeBlob = null; }
+        const blob = new Blob([await resp.arrayBuffer()], { type: 'application/pdf' });
+        const url = URL.createObjectURL(blob);
+        activeBlob = url;
+        state.blobUrls.push(url);
+        slot.innerHTML = `
+          <div class="pdf-viewer-card">
+            <div class="row-between" style="flex-wrap:wrap;gap:8px;">
+              <div>
+                <div style="font-size:14px;font-weight:600;color:var(--paper);">${esc(title || filename)}</div>
+                <div class="mono" style="font-size:11px;color:var(--bone-soft);">${esc(filename)}</div>
+              </div>
+              <div class="row-wrap">
+                <a class="btn btn--sm btn--outline" href="${url}" target="_blank" rel="noopener">Open in tab</a>
+                <button type="button" class="btn btn--sm btn--chartreuse" id="snv-dl">Download</button>
+                <button type="button" class="btn btn--sm btn--outline" id="snv-close">Close</button>
+              </div>
+            </div>
+            <iframe class="pdf-viewer-frame" src="${url}#toolbar=1&navpanes=0" title="${esc(title || filename)}"></iframe>
+          </div>`;
+        document.getElementById('snv-dl').onclick = async () => {
+          try { await downloadBlobFile(`/api/student/notices/download/${encodeURIComponent(filename)}`, filename); }
+          catch (ex) { toast(ex.message, 'err'); }
+        };
+        document.getElementById('snv-close').onclick = () => {
+          slot.innerHTML = '';
+          if (activeBlob) { try { URL.revokeObjectURL(activeBlob); } catch (_) {} activeBlob = null; }
+        };
+        slot.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      } catch (ex) {
+        slot.innerHTML = `<div class="notice-box">${esc(ex.message)}</div>`;
+      }
+    }
+    main.querySelectorAll('[data-nview]').forEach((el) => {
+      el.onclick = (e) => {
+        if (e.target.closest('[data-ndl]')) return;
+        e.stopPropagation();
+        openNoticeInline(el.dataset.nview, el.dataset.ntitle);
+      };
+    });
     main.querySelectorAll('[data-ndl]').forEach((b) => {
-      b.onclick = async () => {
+      b.onclick = async (e) => {
+        e.stopPropagation();
         try {
           await downloadBlobFile(`/api/student/notices/download/${encodeURIComponent(b.dataset.ndl)}`, b.dataset.ndl);
         } catch (ex) { toast(ex.message, 'err'); }
