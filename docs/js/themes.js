@@ -55,11 +55,11 @@
         return legacy;
       }
     } catch (_) {}
-    return 'loam';
+    return 'violet-lime';
   }
 
   function applyTheme(id, persist = true) {
-    const t = BY_ID[id] || BY_ID.loam;
+    const t = BY_ID[id] || BY_ID['violet-lime'];
     const root = document.documentElement;
     if (t.id === 'loam') {
       root.removeAttribute('data-theme');
@@ -75,6 +75,7 @@
       try { sessionStorage.removeItem(STORAGE_KEY); } catch (_) {}
     }
     syncTriggerButtons(t);
+    try { window.dispatchEvent(new CustomEvent('wbthemechange', { detail: t })); } catch (_) {}
     return t;
   }
 
@@ -83,7 +84,7 @@
   }
 
   function syncTriggerButtons(t) {
-    const active = t || BY_ID[getThemeId()] || BY_ID.loam;
+    const active = t || BY_ID[getThemeId()] || BY_ID['violet-lime'];
     document.querySelectorAll('[data-theme-trigger]').forEach((btn) => {
       btn.innerHTML = `${dotsHtml(active)}<span>Theme</span>`;
       btn.title = `Theme: ${active.name} (click to switch)`;
@@ -124,7 +125,7 @@
         <div class="row-between" style="flex-wrap:wrap;gap:10px;">
           <div>
             <h2 style="font-size:20px;font-weight:600;color:var(--soil);">Workspace Themes</h2>
-            <p style="font-size:12.5px;color:var(--soil-soft);">Default Loam o03 + 20 sharp palettes. Saved locally on this device (theme name only — zero school data).</p>
+            <p style="font-size:12.5px;color:var(--soil-soft);">Default Violet &amp; Lime + 20 sharp palettes. Saved locally on this device (theme name only — zero school data).</p>
           </div>
           <div class="row-wrap">
             <button type="button" class="btn btn--sm btn--outline-dark" id="wb-theme-reset">Reset Default</button>
@@ -143,7 +144,7 @@
     wrap.addEventListener('click', (ev) => { if (ev.target === wrap) close(); });
     wrap.querySelector('#wb-theme-close').onclick = close;
     wrap.querySelector('#wb-theme-reset').onclick = () => {
-      applyTheme('loam');
+      applyTheme('violet-lime');
       openThemePicker();
     };
     wrap.querySelectorAll('[data-pick-theme]').forEach((btn) => {

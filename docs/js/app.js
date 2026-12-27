@@ -58,11 +58,20 @@
     try { sessionStorage.removeItem(k); } catch (_) {}
   }
 
+  const _initParams = new URLSearchParams(window.location.search);
+  const _initHash = (window.location.hash || '').replace(/^#/, '');
+  const _initialAuthMode = (
+    _initParams.get('portal') === 'staff' ||
+    _initParams.get('drive') ||
+    _initHash.includes('setup_token=') ||
+    _initHash === 'staff'
+  ) ? 'login' : 'landing';
+
   const state = {
     token: readPersist('wbs_token'),
     schoolCode: readPersist('wbs_school_code').toUpperCase(),
     setupToken: sessionStorage.getItem('wbs_setup_token') || '',
-    authMode: 'login', // login | register
+    authMode: _initialAuthMode, // landing | login | register
     user: null,
     school: null,
     currentSession: String(new Date().getFullYear()),
@@ -742,19 +751,125 @@
   // ==========================================================================
   // ROOT RENDER
   // ==========================================================================
+  function stopLandingHelix() {
+    if (state._landingHelix) {
+      try { state._landingHelix.stop(); } catch (_) {}
+      state._landingHelix = null;
+    }
+    if (state._landingThemeHandler) {
+      window.removeEventListener('wbthemechange', state._landingThemeHandler);
+      state._landingThemeHandler = null;
+    }
+  }
+
   function render() {
     const authEl = document.getElementById('auth-screen');
     const shellEl = document.getElementById('app-shell');
+    const showLanding = !(state.user && state.token) && !(state.brain.colab_reachable && state.authMode === 'register') && state.authMode === 'landing';
+    if (!showLanding) stopLandingHelix();
     if (state.user && state.token) {
       authEl.hidden = true; shellEl.hidden = false;
       renderSidebar(); renderTopbar(); renderMain(); renderFooter();
     } else {
       shellEl.hidden = true; authEl.hidden = false;
       if (state.brain.colab_reachable && state.authMode === 'register') renderSetupWizard(authEl);
+      else if (state.authMode === 'landing') renderLanding(authEl);
       else renderLogin(authEl);
     }
     if (window.WBThemes) window.WBThemes.syncTriggerButtons();
     if (window.WBPWA) window.WBPWA.syncInstallButtons();
+  }
+
+  // ==========================================================================
+  // LANDING SCREEN (Unslop welcome page + live looping Helix 3D mark)
+  // ==========================================================================
+  const ICO_ROLE_STAFF = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="3" y1="12" x2="21" y2="12"/></svg>';
+  const ICO_ROLE_STUDENT = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 10L12 5 2 10l10 5 10-5z"/><path d="M6 12v5c0 1.7 2.7 3 6 3s6-1.3 6-3v-5"/></svg>';
+  const ICO_HL_DIARY = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>';
+  const ICO_HL_CAL = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>';
+  const ICO_HL_NOTICE = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>';
+
+  function renderLanding(el) {
+    stopLandingHelix();
+    el.innerHTML = `
+      <div class="landing-wrap">
+        <header class="landing-top">
+          <div class="brand-lockup">
+            <img class="brand-mark" src="./icons/logo-mark.png" alt="The Learners Group logo" />
+            <div class="brand-wordmark">the learners group</div>
+          </div>
+          <div class="landing-top-actions">
+            <button type="button" class="btn--theme" data-theme-trigger>Theme</button>
+            <button type="button" class="btn--install-sq" data-install-trigger data-install-square hidden>Add to Home</button>
+          </div>
+        </header>
+
+        <section class="landing-hero" aria-labelledby="landing-title">
+          <div class="landing-copy">
+            <h1 id="landing-title" class="landing-title">Welcome to The Learners Group</h1>
+            <p class="landing-sub">Daily attendance, class diaries, timetables, examinations, and school notices organized in one calm workspace for staff and students.</p>
+            <div class="landing-action-block">
+              <p class="landing-prompt">Login as</p>
+              <div class="landing-roles">
+                <button type="button" id="landing-staff-btn" class="landing-role-btn landing-role-btn--staff">
+                  ${ICO_ROLE_STAFF}
+                  <span>Teacher / Admin</span>
+                </button>
+                <a class="landing-role-btn landing-role-btn--student" href="./student/">
+                  ${ICO_ROLE_STUDENT}
+                  <span>Student</span>
+                </a>
+              </div>
+            </div>
+          </div>
+
+          <div class="landing-stage-card" aria-hidden="true">
+            <div id="landing-helix-host" class="landing-helix-host"></div>
+          </div>
+        </section>
+
+        <section class="landing-highlights" aria-label="Workspace highlights">
+          <div class="landing-hl">
+            <span class="landing-hl-ico">${ICO_HL_DIARY}</span>
+            <div>
+              <h2 class="landing-hl-title">Attendance &amp; Diaries</h2>
+              <p class="landing-hl-desc">Track daily roll call, classwork, homework, and shared lesson notes.</p>
+            </div>
+          </div>
+          <div class="landing-hl">
+            <span class="landing-hl-ico">${ICO_HL_CAL}</span>
+            <div>
+              <h2 class="landing-hl-title">Timetables &amp; Exams</h2>
+              <p class="landing-hl-desc">Manage weekly routines, exam schedules, invigilation, and report cards.</p>
+            </div>
+          </div>
+          <div class="landing-hl">
+            <span class="landing-hl-ico">${ICO_HL_NOTICE}</span>
+            <div>
+              <h2 class="landing-hl-title">Notices &amp; Meal Records</h2>
+              <p class="landing-hl-desc">Read official school circulars, teacher messages, and daily meal logs.</p>
+            </div>
+          </div>
+        </section>
+      </div>`;
+
+    const helixHost = document.getElementById('landing-helix-host');
+    if (helixHost && window.WBLoader && typeof window.WBLoader.mount === 'function') {
+      const hv = window.WBLoader.mount(helixHost);
+      state._landingHelix = hv;
+      state._landingThemeHandler = () => {
+        if (state._landingHelix && typeof state._landingHelix.refresh === 'function') {
+          state._landingHelix.refresh();
+        }
+      };
+      window.addEventListener('wbthemechange', state._landingThemeHandler);
+    }
+
+    document.getElementById('landing-staff-btn').onclick = () => {
+      stopLandingHelix();
+      state.authMode = 'login';
+      render();
+    };
   }
 
   // ==========================================================================
@@ -763,12 +878,12 @@
   function renderLogin(el) {
     el.innerHTML = `
       <div class="auth-box stack-md">
-        <div class="row-between">
+        <div class="auth-top-bar">
           <div class="brand-lockup"><img class="brand-mark" src="./icons/logo-mark.png" alt="The Learners Group logo" /><div class="brand-wordmark">the learners group</div></div>
-          <div class="row-wrap">
-            <button type="button" class="btn--install" data-install-trigger hidden>Add to Home Screen</button>
+          <div class="auth-top-actions">
             <button type="button" class="btn--theme" data-theme-trigger>Theme</button>
             <span class="chip chip--lilac">Private workspace</span>
+            <button type="button" class="btn--install-sq" data-install-trigger data-install-square hidden>Add to Home</button>
           </div>
         </div>
         <div id="auth-wake-slot" role="status" aria-live="polite">${wakeBarHtml()}</div>
@@ -785,8 +900,8 @@
             <div class="row-between" style="flex-wrap:wrap;gap:10px;padding-top:4px;">
               ${splitCta(state.brain.colab_reachable ? 'Sign In' : 'Waking Server…', 'chartreuse', `id="login-submit-btn" type="submit" style="align-self:flex-start;" ${state.brain.colab_reachable ? '' : 'disabled'}`)}
               <div class="row-wrap">
+                <button type="button" id="login-back-btn" class="btn btn--sm btn--outline">← Back</button>
                 <button type="button" id="go-register-btn" class="btn btn--sm btn--outline">+ Register a new school</button>
-                <a class="btn btn--sm btn--outline" href="./student/${state.schoolCode ? `?school=${encodeURIComponent(state.schoolCode)}` : ''}">Student portal →</a>
                 <a class="btn btn--sm btn--outline" href="./privacy.html">Privacy policy</a>
               </div>
             </div>
@@ -798,6 +913,10 @@
           ` : ''}
         </div>
       </div>`;
+    document.getElementById('login-back-btn').onclick = () => {
+      state.authMode = 'landing';
+      render();
+    };
     document.getElementById('go-register-btn').onclick = () => {
       state.authMode = 'register';
       render();

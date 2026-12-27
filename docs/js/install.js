@@ -39,13 +39,21 @@
     return !!deferredPrompt || isIosSafari();
   }
 
+  const INSTALL_ICON_SVG = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><polyline points="7 10 12 15 17 10"/><path d="M5 19h14"/></svg>';
+
   function syncInstallButtons() {
     const show = canOfferInstall();
     document.querySelectorAll('[data-install-trigger]').forEach((btn) => {
       btn.hidden = !show;
       btn.style.display = show ? '' : 'none';
       if (show) {
-        btn.textContent = isMobileDevice() ? 'Add to Home Screen' : 'Install App';
+        if (btn.hasAttribute('data-install-square')) {
+          const shortLbl = isMobileDevice() ? 'Add to Home' : 'Install App';
+          btn.innerHTML = `${INSTALL_ICON_SVG}<span>${shortLbl}</span>`;
+          btn.setAttribute('aria-label', isMobileDevice() ? 'Add to Home Screen' : 'Install App');
+        } else {
+          btn.textContent = isMobileDevice() ? 'Add to Home Screen' : 'Install App';
+        }
       }
     });
   }

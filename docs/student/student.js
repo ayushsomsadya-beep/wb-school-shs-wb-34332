@@ -268,12 +268,12 @@
   function renderLogin(el) {
     el.innerHTML = `
       <div class="auth-box stack-md">
-        <div class="row-between">
+        <div class="auth-top-bar">
           <div class="brand-lockup"><img class="brand-mark" src="../icons/logo-mark.png" alt="The Learners Group logo" /><div class="brand-wordmark">the learners group</div></div>
-          <div class="row-wrap">
-            <button type="button" class="btn--install" data-install-trigger hidden>Add to Home Screen</button>
+          <div class="auth-top-actions">
             <button type="button" class="btn--theme" data-theme-trigger>Theme</button>
             <span class="chip chip--lilac">Student &amp; Parent Portal</span>
+            <button type="button" class="btn--install-sq" data-install-trigger data-install-square hidden>Add to Home</button>
           </div>
         </div>
         <div id="st-wake-slot" role="status" aria-live="polite">${wakePillHtml()}</div>
@@ -289,10 +289,7 @@
             <div class="field"><label for="st-pw">Password</label><input id="st-pw" class="input" type="password" autocomplete="current-password" placeholder="learner1234" /></div>
             <div class="row-between" style="flex-wrap:wrap;gap:10px;padding-top:4px;">
               ${splitCta('Sign In', 'chartreuse', `id="st-login-btn" type="submit" ${state.serverReady ? '' : 'disabled'}`)}
-              <div class="row-wrap">
-                <a class="btn btn--sm btn--outline" href="../privacy.html">Privacy policy</a>
-                <a class="btn btn--sm btn--outline" href="../">Staff / Inspector Login →</a>
-              </div>
+              <a class="btn btn--sm btn--outline" href="../">← Back</a>
             </div>
           </form>
         </div>
