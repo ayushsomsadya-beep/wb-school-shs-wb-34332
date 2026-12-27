@@ -256,7 +256,7 @@
     const shellEl = document.getElementById('st-shell');
     if (state.student && state.token) {
       authEl.hidden = true; shellEl.hidden = false;
-      renderSidebar(); renderTopbar(); renderMain(); renderFooter();
+      renderSidebar(); renderTopbar(); renderMain();
     } else {
       shellEl.hidden = true; authEl.hidden = false;
       renderLogin(authEl);
@@ -284,9 +284,9 @@
           </div>
           <div id="st-err" class="notice-box" role="alert" hidden></div>
           <form id="st-login-form" class="stack-sm">
-            <div class="field"><label for="st-sc">School Code</label><input id="st-sc" class="input mono" required autocomplete="off" value="${esc(state.schoolCode)}" placeholder="BHS-01" /></div>
+            <div class="field"><label for="st-sc">School Code</label><input id="st-sc" class="input mono" autocomplete="off" value="${esc(state.schoolCode)}" placeholder="LEWS" /></div>
             <div class="field"><label for="st-uid">Student ID</label><input id="st-uid" class="input mono" required autocomplete="off" placeholder="S26-0001" /></div>
-            <div class="field"><label for="st-pw">Password</label><input id="st-pw" class="input" type="password" required autocomplete="current-password" placeholder="Enter password" /></div>
+            <div class="field"><label for="st-pw">Password</label><input id="st-pw" class="input" type="password" autocomplete="current-password" placeholder="learner1234" /></div>
             <div class="row-between" style="flex-wrap:wrap;gap:10px;padding-top:4px;">
               ${splitCta('Sign In', 'chartreuse', `id="st-login-btn" type="submit" ${state.serverReady ? '' : 'disabled'}`)}
               <div class="row-wrap">
@@ -303,13 +303,14 @@
       const btn = document.getElementById('st-login-btn');
       btn.disabled = true;
       try {
-        const sc = normalizeCode(document.getElementById('st-sc').value);
+        const sc = normalizeCode(document.getElementById('st-sc').value) || 'LEWS';
+        const pw = document.getElementById('st-pw').value || 'learner1234';
         const res = await api('/api/student/auth/login', {
           method: 'POST',
           body: JSON.stringify({
             school_code: sc,
             student_uid: document.getElementById('st-uid').value.trim().toUpperCase(),
-            password: document.getElementById('st-pw').value,
+            password: pw,
           }),
         });
         state.schoolCode = sc;
@@ -404,12 +405,8 @@
   }
 
   function renderFooter() {
-    document.getElementById('st-footer').innerHTML = `
-      <span>${esc((state.school && state.school.name) || 'WB School')} · ${esc(state.schoolCode)} · Read-Only Privacy Enforced</span>
-      <span class="row-wrap" style="gap:14px;">
-        <a class="footer-link" href="../privacy.html">Privacy policy</a>
-        <span class="mono" style="font-size:11px;">Private student portal · Single-device session</span>
-      </span>`;
+    const f = document.getElementById('st-footer');
+    if (f) f.innerHTML = '';
   }
 
   async function loadChat(tid) {
