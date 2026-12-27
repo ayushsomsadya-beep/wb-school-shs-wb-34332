@@ -199,7 +199,7 @@
       if (!gl) return;
       var dpr = Math.min(w.devicePixelRatio || 1, 2);
       var px = Math.round((cv.clientWidth || 220) * dpr);
-      if (cv.width !== px) { cv.width = px; cv.height = px; }
+      if (cv.width !== px || cv.height !== px) { cv.width = px; cv.height = px; }
       api.gap = helix(reduced() ? 0 : api.phase, api.force, api.view, cols, buf);
       gl.viewport(0, 0, px, px);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
