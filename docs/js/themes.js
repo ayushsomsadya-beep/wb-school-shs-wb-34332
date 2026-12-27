@@ -1,5 +1,5 @@
 /* ==========================================================================
-   WB School AI — Shared Theme Engine (Loam o03 Default + 20 Presets)
+   The Learners Group — Shared Theme Engine (Loam o03 Default + 20 Presets)
    Saved ONLY as theme ID in localStorage (zero tokens / zero school data / zero tracking).
    ========================================================================== */
 (function () {

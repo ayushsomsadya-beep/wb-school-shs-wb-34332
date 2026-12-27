@@ -735,9 +735,85 @@ def _student_aes_key() -> bytes:
         return _derive_aes_key("local-dev-only-test-key-0123456789")
     raise HTTPException(status_code=503, detail="TENANT_MASTER_KEY is not configured.")
 
+DEFAULT_STUDENT_PASSWORD = "learner1234"
+
+_ROMAN_CLASS_MAP = [
+    ("XII", 12), ("XI", 11), ("VIII", 8), ("VII", 7), ("IX", 9),
+    ("VI", 6), ("IV", 4), ("III", 3), ("II", 2), ("X", 10), ("V", 5), ("I", 1),
+]
+
+def _parse_class_number(class_name: str) -> Optional[int]:
+    txt = str(class_name or "").strip().upper()
+    m = re.search(r"(?<!\d)(1[0-2]|[1-9])(?!\d)", txt)
+    if m:
+        return int(m.group(1))
+    # Match standalone Roman numerals (e.g., "CLASS IX", "XI-SCIENCE", "VIII")
+    tokens = re.findall(r"[A-Z]+", txt)
+    for tok in tokens:
+        for rom, num in _ROMAN_CLASS_MAP:
+            if tok == rom:
+                return num
+    return None
+
+def _parse_stream_letter(class_name: str, section: str) -> str:
+    combined = f"{class_name or ''} {section or ''}".upper()
+    sec_u = str(section or "").strip().upper()
+    # Science: SCI, SCIENCE, PURE SCI, PURESCI, BIO SCI, BIOSCI, MATH SCI, Sci-A, Sci1, or section "S"
+    if (
+        re.search(r"\b(SCI|SCIENCE|PURE\s*SCI(?:ENCE)?|BIO\s*SCI(?:ENCE)?|MATH\s*SCI(?:ENCE)?)\b", combined)
+        or re.search(r"(?<![A-Z])(?:PURE|BIO|MATH)?SCI(?:ENCE)?(?![A-Z]{2,})", combined)
+        or sec_u == "S"
+    ):
+        return "S"
+    # Commerce: COM, COMM, COMMERCE, Com-A, CommA, Comm1, or section "C" (avoid matching COMP / COMPUTER / COMBO)
+    if (
+        re.search(r"\b(COM|COMM|COMMERCE)\b", combined)
+        or re.search(r"(?<![A-Z])COMM(?:ERCE)?(?![A-Z]{2,})", combined)
+        or re.search(r"(?<![A-Z])COM(?:[0-9]|[-_\s]|$)", combined)
+        or sec_u == "C"
+    ):
+        return "C"
+    # Arts / Humanities: ARTS, ART, HUM, HUMANITIES, Arts-A, ArtsA, Arts1, or section "A"
+    if (
+        re.search(r"\b(ARTS?|HUM|HUMANITIES)\b", combined)
+        or re.search(r"(?<![A-Z])ARTS?(?![A-Z]{2,})", combined)
+        or re.search(r"(?<![A-Z])HUM(?:ANITIES)?(?![A-Z]{2,})", combined)
+        or sec_u == "A"
+    ):
+        return "A"
+    return ""
+
+def _session_two_digits() -> str:
+    sess_lbl = ""
+    try:
+        sess_lbl = get_current_session()
+    except Exception:
+        pass
+    m = re.match(r"^(20\d{2})", str(sess_lbl or "").strip())
+    return m.group(1)[-2:] if m else str(now_ist().year)[-2:]
+
+def _gen_student_uid_for_class(class_name: str, section: str, roll_no: int) -> str:
+    """Q53 (1A, 2B):
+    - Non-stream (1–10): <YY><CC><SECTION><RR>, e.g. 2609A03 (keeps full section for A1/A2 uniqueness!)
+    - Stream (11 & 12):  <YY><11|12><A|C|S><RR>, e.g. 2811S03
+    """
+    yy = _session_two_digits()
+    rr = f"{int(roll_no):02d}"
+    sec_clean = re.sub(r"[^A-Z0-9]", "", str(section or "").upper())
+    sec_tok = sec_clean if sec_clean else "A"
+    cnum = _parse_class_number(class_name)
+    if cnum is None:
+        clean_cls = re.sub(r"[^A-Z0-9]", "", str(class_name or "").upper())[:2] or "00"
+        return f"{yy}{clean_cls}{sec_tok}{rr}"
+    cc = f"{cnum:02d}"
+    if cnum in (11, 12):
+        stream = _parse_stream_letter(class_name, section)
+        if stream:
+            return f"{yy}{cc}{stream}{rr}"
+    return f"{yy}{cc}{sec_tok}{rr}"
+
 def _gen_student_password() -> str:
-    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789"
-    return "".join(secrets.choice(alphabet) for _ in range(8))
+    return DEFAULT_STUDENT_PASSWORD
 
 def _next_student_uid(conn: sqlite3.Connection) -> str:
     sess_lbl = ""
@@ -1618,8 +1694,8 @@ async def api_save_class(request: Request, user: dict = Depends(require_head_rol
         ct_id = int(raw_ct) if raw_ct else None
     except (TypeError, ValueError):
         raise HTTPException(status_code=400, detail="Valid numeric class_teacher_id is required.")
-    if not cname or not (1 <= len(sec) <= 3):
-        raise HTTPException(status_code=400, detail="class_name and section (1–3 chars) are required.")
+    if not cname or not (1 <= len(sec) <= 12):
+        raise HTTPException(status_code=400, detail="class_name and section (1–12 chars, e.g. A, B, Science, Commerce, Arts) are required.")
 
     def _run():
         with get_conn() as conn:
@@ -1705,7 +1781,8 @@ async def api_save_student(request: Request, user: dict = Depends(require_head_r
 
     def _run():
         with get_conn() as conn:
-            if not conn.execute("SELECT 1 FROM classes WHERE id=? AND is_active=1", (cid,)).fetchone():
+            crow = conn.execute("SELECT class_name, section FROM classes WHERE id=? AND is_active=1", (cid,)).fetchone()
+            if not crow:
                 raise HTTPException(status_code=404, detail="Selected class/section not found or inactive.")
             existing = conn.execute("SELECT id, is_active, student_uid, student_pw_hash FROM students WHERE class_id=? AND roll_no=?", (cid, roll_no)).fetchone()
             if existing and not existing["is_active"]:
@@ -1718,8 +1795,26 @@ async def api_save_student(request: Request, user: dict = Depends(require_head_r
                     status_code=409,
                     detail=f"Roll {roll_no} is already assigned to active student ({existing['student_uid']}). Use Edit on that student row or choose a different roll number.",
                 )
-            created_uid = (existing["student_uid"] if existing and existing["student_uid"] else _next_student_uid(conn))
-            created_pw = _gen_student_password()
+            if existing and existing["student_uid"]:
+                created_uid = existing["student_uid"]
+            else:
+                created_uid = _gen_student_uid_for_class(crow["class_name"], crow["section"], roll_no)
+                dup_uid = conn.execute(
+                    "SELECT id FROM students WHERE UPPER(student_uid)=UPPER(?) AND (? IS NULL OR id != ?)",
+                    (created_uid, existing["id"] if existing else None, existing["id"] if existing else None),
+                ).fetchone()
+                if dup_uid:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Student ID '{created_uid}' already exists (Option 2B: roll numbers must be unique across sections in the same class/stream).",
+                    )
+            custom_pw = str(body.get("password", "") or "").strip()
+            if custom_pw:
+                if len(custom_pw) < 6 or len(custom_pw) > 64:
+                    raise HTTPException(status_code=400, detail="Student password must be 6–64 characters.")
+                created_pw = custom_pw
+            else:
+                created_pw = _gen_student_password()
             pw_hash = _hash_password(created_pw)
             ct_b64, nonce_b64 = _encrypt_token(created_pw, _student_aes_key())
             if existing:

@@ -137,7 +137,14 @@
     const headers = Object.assign({ 'Cache-Control': 'no-store' }, options.headers || {});
     if (state.token) headers.Authorization = `Bearer ${state.token}`;
     if (options.body && !(options.body instanceof FormData)) headers['Content-Type'] = 'application/json';
-    const resp = await fetch(`${BRIDGE_URL}${path}`, Object.assign({ cache: 'no-store' }, options, { headers }));
+    const isQuiet = path.startsWith('/api/bridge/status') || path.startsWith('/api/health');
+    if (!isQuiet && window.WBLoader) window.WBLoader.show('Loading…');
+    let resp;
+    try {
+      resp = await fetch(`${BRIDGE_URL}${path}`, Object.assign({ cache: 'no-store' }, options, { headers }));
+    } finally {
+      if (!isQuiet && window.WBLoader) window.WBLoader.hide();
+    }
     if (resp.status === 401 && path !== '/api/student/auth/login' && state.token) {
       clearStudentSessionState();
       toast('Session ended. Please sign in again.', 'err'); render();
@@ -153,7 +160,13 @@
   }
 
   async function fetchBlobUrl(path) {
-    const resp = await fetch(`${BRIDGE_URL}${path}`, { headers: { Authorization: `Bearer ${state.token}` }, cache: 'no-store' });
+    if (window.WBLoader) window.WBLoader.show('Downloading…');
+    let resp;
+    try {
+      resp = await fetch(`${BRIDGE_URL}${path}`, { headers: { Authorization: `Bearer ${state.token}` }, cache: 'no-store' });
+    } finally {
+      if (window.WBLoader) window.WBLoader.hide();
+    }
     if (!resp.ok) throw new Error('File unavailable.');
     const u = URL.createObjectURL(await resp.blob());
     state.blobUrls.push(u);
@@ -161,7 +174,13 @@
   }
 
   async function downloadBlobFile(path, filename) {
-    const resp = await fetch(`${BRIDGE_URL}${path}`, { headers: { Authorization: `Bearer ${state.token}` }, cache: 'no-store' });
+    if (window.WBLoader) window.WBLoader.show('Downloading…');
+    let resp;
+    try {
+      resp = await fetch(`${BRIDGE_URL}${path}`, { headers: { Authorization: `Bearer ${state.token}` }, cache: 'no-store' });
+    } finally {
+      if (window.WBLoader) window.WBLoader.hide();
+    }
     if (!resp.ok) throw new Error('File unavailable.');
     const u = URL.createObjectURL(await resp.blob());
     const a = document.createElement('a');
@@ -661,6 +680,7 @@
     async function openNoticeInline(filename, title) {
       if (!slot || !filename) return;
       slot.innerHTML = `<div class="pdf-viewer-card"><div style="font-size:13px;color:var(--bone-soft);">Loading ${esc(title || filename)}…</div></div>`;
+      if (window.WBLoader) window.WBLoader.show('Loading notice…');
       try {
         const resp = await fetch(`${BRIDGE_URL}/api/student/notices/download/${encodeURIComponent(filename)}`, {
           headers: { Authorization: `Bearer ${state.token}` },
@@ -698,6 +718,8 @@
         slot.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       } catch (ex) {
         slot.innerHTML = `<div class="notice-box">${esc(ex.message)}</div>`;
+      } finally {
+        if (window.WBLoader) window.WBLoader.hide();
       }
     }
     main.querySelectorAll('[data-nview]').forEach((el) => {

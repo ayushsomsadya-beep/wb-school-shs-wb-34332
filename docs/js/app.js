@@ -393,7 +393,13 @@
   }
 
   async function fetchAuthBlobUrl(path) {
-    const resp = await fetch(`${BRIDGE_URL}${path}`, { headers: { Authorization: `Bearer ${state.token}` }, cache: 'no-store' });
+    if (window.WBLoader) window.WBLoader.show('Loading file…');
+    let resp;
+    try {
+      resp = await fetch(`${BRIDGE_URL}${path}`, { headers: { Authorization: `Bearer ${state.token}` }, cache: 'no-store' });
+    } finally {
+      if (window.WBLoader) window.WBLoader.hide();
+    }
     if (!resp.ok) throw new Error('File unavailable.');
     const u = URL.createObjectURL(await resp.blob());
     _activeBlobUrls.push(u);
@@ -401,7 +407,13 @@
   }
 
   async function downloadAuthBlob(path, filename) {
-    const resp = await fetch(`${BRIDGE_URL}${path}`, { headers: { Authorization: `Bearer ${state.token}` }, cache: 'no-store' });
+    if (window.WBLoader) window.WBLoader.show('Downloading…');
+    let resp;
+    try {
+      resp = await fetch(`${BRIDGE_URL}${path}`, { headers: { Authorization: `Bearer ${state.token}` }, cache: 'no-store' });
+    } finally {
+      if (window.WBLoader) window.WBLoader.hide();
+    }
     if (!resp.ok) throw new Error('File unavailable.');
     const u = URL.createObjectURL(await resp.blob());
     const a = document.createElement('a');
@@ -420,7 +432,14 @@
     if (options.body && !(options.body instanceof FormData) && !headers['Content-Type']) {
       headers['Content-Type'] = 'application/json';
     }
-    const resp = await fetch(`${BRIDGE_URL}${path}`, Object.assign({ cache: 'no-store' }, options, { headers }));
+    const isQuiet = path.startsWith('/api/bridge/status') || path.startsWith('/api/health');
+    if (!isQuiet && window.WBLoader) window.WBLoader.show('Loading…');
+    let resp;
+    try {
+      resp = await fetch(`${BRIDGE_URL}${path}`, Object.assign({ cache: 'no-store' }, options, { headers }));
+    } finally {
+      if (!isQuiet && window.WBLoader) window.WBLoader.hide();
+    }
     const ct = resp.headers.get('content-type') || '';
     const data = ct.includes('application/json') ? await resp.json() : await resp.text();
     if (!resp.ok) {
@@ -438,6 +457,7 @@
   }
 
   async function downloadPdf(filename) {
+    if (window.WBLoader) window.WBLoader.show('Downloading PDF…');
     try {
       const resp = await fetch(`${BRIDGE_URL}/api/pdfs/download/${encodeURIComponent(filename)}`, {
         cache: 'no-store',
@@ -452,6 +472,7 @@
       setTimeout(() => URL.revokeObjectURL(url), 4000);
       toast(`Downloaded ${filename}`, 'ok');
     } catch (e) { toast(e.message, 'err'); }
+    finally { if (window.WBLoader) window.WBLoader.hide(); }
   }
 
   // ==========================================================================
@@ -1678,7 +1699,7 @@
         ${isHead() ? `
           <form id="cls-form" class="grid-4" style="padding-top:8px;">
             <div class="field"><label>Class Name *</label><input id="c-name" class="input" required placeholder="Class V" /></div>
-            <div class="field"><label>Section *</label><input id="c-sec" class="input" value="A" required maxlength="3" /></div>
+            <div class="field"><label>Section *</label><input id="c-sec" class="input" value="A" required maxlength="12" placeholder="A, Science, Arts" /></div>
             <div class="field"><label>Class Teacher (CT)</label><select id="c-ct" class="select"><option value="">-- Select CT --</option>${state.teachers.map((t) => `<option value="${t.id}">${esc(t.name)} (${esc(t.short_code)})</option>`).join('')}</select></div>
             <div class="field"><label>Next class</label><select id="c-next-sel" class="select"><option value="Passed Out">Passed Out</option>${state.classes.map((c) => { const lbl = `${c.class_name}-${c.section}`; return `<option value="${esc(lbl)}">${esc(lbl)}</option>`; }).join('')}<option value="__custom__">Custom / Stream</option></select><input id="c-next-custom" class="input" style="margin-top:8px;display:none;" placeholder="Class VI-A or Class XII-Sci-A" /></div>
             <div class="field"><label>Room No</label><input id="c-room" class="input" placeholder="Room 101" /></div>
@@ -1742,6 +1763,7 @@
             <div class="field"><label>Student Name *</label><input id="s-name" class="input" required /></div>
             <div class="field"><label>Banglar Shiksha ID</label><input id="s-bsid" class="input mono" /></div>
             <div class="field"><label>Guardian Phone</label><input id="s-phone" class="input mono" /></div>
+            <div class="field"><label>Password (default: learner1234)</label><input id="s-pw" class="input mono" minlength="6" maxlength="64" autocomplete="new-password" placeholder="learner1234" /></div>
             <div class="field" style="justify-content:flex-end;">${splitCta('Add Student', 'soil', 'type="submit"')}</div>
           </form>` : '<p style="border-top:1px solid var(--soil-stroke);padding-top:12px;font-size:12.5px;color:var(--soil-soft);">Create at least one Class &amp; Section above before adding students.</p>') : ''}
       </div>
@@ -1844,7 +1866,8 @@
       const btn = sf.querySelector('button[type="submit"]');
       await withBusy(btn, async () => {
         try {
-          const res = await api('/api/students', { method: 'POST', body: JSON.stringify({ class_id: +document.getElementById('s-cls').value, roll_no: +document.getElementById('s-roll').value, name: document.getElementById('s-name').value.trim(), banglar_shiksha_id: document.getElementById('s-bsid').value.trim(), guardian_phone: document.getElementById('s-phone').value.trim() }) });
+          const sPwEl = document.getElementById('s-pw');
+          const res = await api('/api/students', { method: 'POST', body: JSON.stringify({ class_id: +document.getElementById('s-cls').value, roll_no: +document.getElementById('s-roll').value, name: document.getElementById('s-name').value.trim(), banglar_shiksha_id: document.getElementById('s-bsid').value.trim(), guardian_phone: document.getElementById('s-phone').value.trim(), password: sPwEl ? sPwEl.value.trim() : '' }) });
           await loadWorkspaceData();
           toast(res.student_uid ? `Student saved (ID: ${res.student_uid}).` : 'Student saved.', 'ok');
           renderStudents(main);
@@ -2671,6 +2694,7 @@
     async function openInlinePdf(filename) {
       if (!slot || !filename) return;
       slot.innerHTML = `<div class="pdf-viewer-card"><div style="font-size:13px;color:var(--bone-soft);">Loading ${esc(filename)}…</div></div>`;
+      if (window.WBLoader) window.WBLoader.show('Loading PDF…');
       try {
         const resp = await fetch(`${BRIDGE_URL}/api/pdfs/download/${encodeURIComponent(filename)}`, {
           cache: 'no-store',
@@ -2681,7 +2705,7 @@
         const blob = new Blob([await resp.arrayBuffer()], { type: 'application/pdf' });
         const url = URL.createObjectURL(blob);
         activeBlob = url;
-        state.staffBlobUrls.push(url);
+        _activeBlobUrls.push(url);
         slot.innerHTML = `
           <div class="pdf-viewer-card">
             <div class="row-between" style="flex-wrap:wrap;gap:8px;">
@@ -2702,6 +2726,8 @@
         slot.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       } catch (ex) {
         slot.innerHTML = `<div class="notice-box">${esc(ex.message)}</div>`;
+      } finally {
+        if (window.WBLoader) window.WBLoader.hide();
       }
     }
     document.getElementById('pdf-ref').onclick = async () => { await loadWorkspaceData(); renderPdfs(main); };
@@ -2782,6 +2808,7 @@
     };
     main.querySelectorAll('[data-adl]').forEach((b) => {
       b.onclick = async () => {
+        if (window.WBLoader) window.WBLoader.show('Downloading PDF…');
         try {
           const resp = await fetch(`${BRIDGE_URL}/api/sessions/archive/${encodeURIComponent(state.archiveLabel)}/pdf/${encodeURIComponent(b.dataset.adl)}`, {
             cache: 'no-store',
@@ -2795,6 +2822,7 @@
           setTimeout(() => URL.revokeObjectURL(url), 4000);
           toast(`Downloaded ${b.dataset.adl}`, 'ok');
         } catch (ex) { toast(ex.message, 'err'); }
+        finally { if (window.WBLoader) window.WBLoader.hide(); }
       };
     });
   }
