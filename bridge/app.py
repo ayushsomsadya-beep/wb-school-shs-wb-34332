@@ -3439,3 +3439,300 @@ def student_download_notice(filename: str, student: dict = Depends(get_current_s
         raise HTTPException(status_code=404, detail="Notice PDF not found.")
     return Response(content=data, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{safe_name}"'})
 
+
+# ==============================================================================
+# LECTURES (Embedded Unlisted/Public YouTube Videos — ZERO Drive video upload!)
+# - Teachers post for active Class & Section; Head (Admin/HM/TIC) can also post Whole School.
+# - Teachers edit/delete only their own lectures; Head manages any.
+# - SI / DI Inspectors are strictly BLOCKED (403) & hidden from nav.
+# - Students watch ONLY their exact class_id (+ Whole School) inline inside the app.
+# ==============================================================================
+ALLOWED_LECTURE_STATUSES = {"recorded", "live", "upcoming"}
+_YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_YT_HOSTS = {
+    "youtube.com", "www.youtube.com", "m.youtube.com",
+    "music.youtube.com", "youtube-nocookie.com", "www.youtube-nocookie.com",
+    "youtu.be", "www.youtu.be",
+}
+
+
+def _extract_youtube_video_id(raw_url: str) -> Optional[str]:
+    """Strictly parse and validate an 11-char YouTube video ID from standard YT URL formats."""
+    from urllib.parse import parse_qs, urlparse
+
+    s = str(raw_url or "").strip()
+    if not s or len(s) > 512:
+        return None
+    if _YT_ID_RE.match(s):
+        return s
+    if not re.match(r"^https?://", s, re.I):
+        if re.match(r"^(?:www\.|m\.|music\.)?(?:youtube\.com|youtube-nocookie\.com|youtu\.be)/", s, re.I):
+            s = "https://" + s
+        else:
+            return None
+    try:
+        parsed = urlparse(s)
+    except Exception:
+        return None
+    if parsed.scheme.lower() not in ("http", "https"):
+        return None
+    host = (parsed.hostname or "").lower()
+    if host not in _YT_HOSTS:
+        return None
+    path_parts = [p for p in parsed.path.split("/") if p]
+    candidate = ""
+    if host.endswith("youtu.be"):
+        candidate = path_parts[0] if path_parts else ""
+    else:
+        qs = parse_qs(parsed.query)
+        if "v" in qs and qs["v"]:
+            candidate = qs["v"][0]
+        elif len(path_parts) >= 2 and path_parts[0] in ("embed", "live", "shorts", "v"):
+            candidate = path_parts[1]
+    candidate = candidate.strip()
+    return candidate if _YT_ID_RE.match(candidate) else None
+
+
+def _norm_lecture_status(raw: str) -> str:
+    st = str(raw or "recorded").strip().lower()
+    return st if st in ALLOWED_LECTURE_STATUSES else "recorded"
+
+
+def _serialize_lecture(r: sqlite3.Row) -> Dict[str, Any]:
+    d = dict(r)
+    vid = str(d.get("youtube_id", "")).strip()
+    d["thumbnail_url"] = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg" if _YT_ID_RE.match(vid) else ""
+    d["embed_url"] = f"https://www.youtube-nocookie.com/embed/{vid}?rel=0&modestbranding=1" if _YT_ID_RE.match(vid) else ""
+    if d.get("scope") == "all":
+        d["class_label"] = "Whole School"
+    else:
+        cn = str(d.get("class_name") or "").strip()
+        sec = str(d.get("section") or "").strip()
+        d["class_label"] = f"{cn}-{sec}" if cn else "Section"
+    return d
+
+
+@app.get("/api/lectures")
+def api_list_lectures(
+    class_id: Optional[str] = None,
+    subject: str = "",
+    status: str = "",
+    q: str = "",
+    user: dict = Depends(require_non_inspector),
+):
+    sql = """SELECT l.*, c.class_name, c.section
+             FROM lectures l
+             LEFT JOIN classes c ON l.class_id=c.id
+             WHERE l.is_active=1 AND (l.scope='all' OR c.is_active=1)"""
+    params: List[Any] = []
+    if class_id is not None and str(class_id).strip() != "":
+        raw_cid = str(class_id).strip().lower()
+        if raw_cid == "all":
+            sql += " AND l.scope='all'"
+        else:
+            try:
+                sql += " AND l.scope='class' AND l.class_id=?"
+                params.append(int(raw_cid))
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Invalid class_id filter.")
+    if subject.strip():
+        sql += " AND LOWER(l.subject)=LOWER(?)"
+        params.append(subject.strip())
+    if status.strip() and status.strip().lower() in ALLOWED_LECTURE_STATUSES:
+        sql += " AND l.status=?"
+        params.append(status.strip().lower())
+    if q.strip():
+        like = f"%{q.strip()}%"
+        sql += " AND (l.title LIKE ? OR l.description LIKE ? OR l.subject LIKE ? OR l.author_name LIKE ?)"
+        params.extend([like, like, like, like])
+    sql += " ORDER BY CASE l.status WHEN 'live' THEN 0 WHEN 'upcoming' THEN 1 ELSE 2 END, l.id DESC LIMIT 200"
+    with get_conn() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return {"status": "ok", "lectures": [_serialize_lecture(r) for r in rows]}
+
+
+@app.post("/api/lectures")
+async def api_create_lecture(request: Request, user: dict = Depends(require_non_inspector)):
+    ip, ua = _client_meta(request)
+    body = await _read_json_obj(request)
+    title = str(body.get("title", "")).strip()
+    description = str(body.get("description", "")).strip()
+    subject = str(body.get("subject", "")).strip()
+    yt_url = str(body.get("youtube_url", "")).strip()
+    scope = str(body.get("scope", "class")).strip().lower()
+    status = _norm_lecture_status(body.get("status", "recorded"))
+    raw_cid = body.get("class_id")
+
+    if not title or len(title) > 160:
+        raise HTTPException(status_code=400, detail="Title is required (max 160 chars).")
+    if len(description) > 2000:
+        raise HTTPException(status_code=400, detail="Description must be 2000 characters or fewer.")
+    if len(subject) > 80:
+        raise HTTPException(status_code=400, detail="Subject must be 80 characters or fewer.")
+    vid = _extract_youtube_video_id(yt_url)
+    if not vid:
+        raise HTTPException(status_code=400, detail="Enter a valid YouTube video URL (youtube.com/watch?v=..., youtu.be/..., live/..., embed/...).")
+    if scope not in ("class", "all"):
+        raise HTTPException(status_code=400, detail="Invalid scope.")
+    if scope == "all":
+        if not user.get("is_admin"):
+            raise HTTPException(status_code=403, detail="Only Admin/HM/TIC can post Whole School lectures.")
+        cid: Optional[int] = None
+    else:
+        if isinstance(raw_cid, bool) or raw_cid is None or str(raw_cid).strip() == "":
+            raise HTTPException(status_code=400, detail="Select a valid Class & Section.")
+        try:
+            cid = int(raw_cid)
+        except Exception:
+            raise HTTPException(status_code=400, detail="Select a valid Class & Section.")
+
+    ts = now_ist_str()
+
+    def _run():
+        with get_conn() as conn:
+            target_lbl = "Whole School"
+            if scope == "class":
+                crow = conn.execute("SELECT class_name, section FROM classes WHERE id=? AND is_active=1", (cid,)).fetchone()
+                if not crow:
+                    raise HTTPException(status_code=404, detail="Selected class/section not found or inactive.")
+                target_lbl = f"{crow['class_name']}-{crow['section']}"
+            cur = conn.execute(
+                """INSERT INTO lectures
+                   (class_id, scope, subject, title, description, youtube_id, status,
+                    author_user_id, author_name, author_post, created_at_ist, updated_at_ist, is_active)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)""",
+                (cid, scope, subject, title, description, vid, status,
+                 user.get("id"), user.get("full_name", "Staff"), user.get("post_name", "Teacher"), ts, ts),
+            )
+            lid = cur.lastrowid
+            row = conn.execute(
+                "SELECT l.*, c.class_name, c.section FROM lectures l LEFT JOIN classes c ON l.class_id=c.id WHERE l.id=?",
+                (lid,),
+            ).fetchone()
+            log_audit(
+                user, "CREATE_LECTURE", f"{title} ({target_lbl})",
+                after={"lecture_id": lid, "scope": scope, "class_id": cid, "youtube_id": vid, "status": status},
+                ip_hint=ip, device_hint=ua, conn=conn,
+            )
+        return {"status": "ok", "lecture": _serialize_lecture(row)}
+
+    return await asyncio.to_thread(_run)
+
+
+@app.patch("/api/lectures/{lecture_id}")
+async def api_update_lecture(lecture_id: int, request: Request, user: dict = Depends(require_non_inspector)):
+    ip, ua = _client_meta(request)
+    body = await _read_json_obj(request)
+
+    def _run():
+        with get_conn() as conn:
+            existing = conn.execute("SELECT * FROM lectures WHERE id=? AND is_active=1", (lecture_id,)).fetchone()
+            if not existing:
+                raise HTTPException(status_code=404, detail="Lecture not found.")
+            if not user.get("is_admin") and existing["author_user_id"] != user.get("id"):
+                raise HTTPException(status_code=403, detail="You can only edit your own lectures.")
+            new_title = str(body.get("title", existing["title"])).strip()
+            new_desc = str(body.get("description", existing["description"])).strip()
+            new_subj = str(body.get("subject", existing["subject"])).strip()
+            new_status = _norm_lecture_status(body.get("status", existing["status"]))
+            new_scope = str(body.get("scope", existing["scope"])).strip().lower()
+            raw_cid = body.get("class_id", existing["class_id"])
+            if not new_title or len(new_title) > 160:
+                raise HTTPException(status_code=400, detail="Title is required (max 160 chars).")
+            if len(new_desc) > 2000:
+                raise HTTPException(status_code=400, detail="Description must be 2000 characters or fewer.")
+            if len(new_subj) > 80:
+                raise HTTPException(status_code=400, detail="Subject must be 80 characters or fewer.")
+            new_vid = existing["youtube_id"]
+            if "youtube_url" in body and str(body.get("youtube_url", "")).strip():
+                parsed_vid = _extract_youtube_video_id(body["youtube_url"])
+                if not parsed_vid:
+                    raise HTTPException(status_code=400, detail="Enter a valid YouTube video URL.")
+                new_vid = parsed_vid
+            if new_scope not in ("class", "all"):
+                raise HTTPException(status_code=400, detail="Invalid scope.")
+            if new_scope == "all":
+                if not user.get("is_admin"):
+                    raise HTTPException(status_code=403, detail="Only Admin/HM/TIC can set Whole School scope.")
+                new_cid: Optional[int] = None
+            else:
+                try:
+                    new_cid = int(raw_cid)
+                except Exception:
+                    raise HTTPException(status_code=400, detail="Select a valid Class & Section.")
+                if not conn.execute("SELECT 1 FROM classes WHERE id=? AND is_active=1", (new_cid,)).fetchone():
+                    raise HTTPException(status_code=404, detail="Selected class/section not found or inactive.")
+            ts = now_ist_str()
+            conn.execute(
+                """UPDATE lectures SET class_id=?, scope=?, subject=?, title=?, description=?,
+                   youtube_id=?, status=?, updated_at_ist=? WHERE id=?""",
+                (new_cid, new_scope, new_subj, new_title, new_desc, new_vid, new_status, ts, lecture_id),
+            )
+            row = conn.execute(
+                "SELECT l.*, c.class_name, c.section FROM lectures l LEFT JOIN classes c ON l.class_id=c.id WHERE l.id=?",
+                (lecture_id,),
+            ).fetchone()
+            log_audit(
+                user, "EDIT_LECTURE", new_title,
+                before={"title": existing["title"], "scope": existing["scope"], "class_id": existing["class_id"], "status": existing["status"]},
+                after={"title": new_title, "scope": new_scope, "class_id": new_cid, "status": new_status, "youtube_id": new_vid},
+                ip_hint=ip, device_hint=ua, conn=conn,
+            )
+        return {"status": "ok", "lecture": _serialize_lecture(row)}
+
+    return await asyncio.to_thread(_run)
+
+
+@app.delete("/api/lectures/{lecture_id}")
+async def api_delete_lecture(lecture_id: int, request: Request, user: dict = Depends(require_non_inspector)):
+    ip, ua = _client_meta(request)
+
+    def _run():
+        with get_conn() as conn:
+            existing = conn.execute("SELECT * FROM lectures WHERE id=? AND is_active=1", (lecture_id,)).fetchone()
+            if not existing:
+                raise HTTPException(status_code=404, detail="Lecture not found.")
+            if not user.get("is_admin") and existing["author_user_id"] != user.get("id"):
+                raise HTTPException(status_code=403, detail="You can only delete your own lectures.")
+            conn.execute("UPDATE lectures SET is_active=0, updated_at_ist=? WHERE id=?", (now_ist_str(), lecture_id))
+            log_audit(
+                user, "DELETE_LECTURE", existing["title"],
+                before={"is_active": 1, "youtube_id": existing["youtube_id"]},
+                after={"is_active": 0},
+                ip_hint=ip, device_hint=ua, conn=conn,
+            )
+        return {"status": "ok", "deleted_id": lecture_id}
+
+    return await asyncio.to_thread(_run)
+
+
+@app.get("/api/student/lectures")
+def student_list_lectures(
+    subject: str = "",
+    status: str = "",
+    q: str = "",
+    student: dict = Depends(get_current_student),
+):
+    """Strict isolation: returns ONLY active lectures assigned to THIS student's exact class_id or Whole School."""
+    sql = """SELECT l.id, l.class_id, l.scope, l.subject, l.title, l.description, l.youtube_id,
+                    l.status, l.author_name, l.author_post, l.created_at_ist, c.class_name, c.section
+             FROM lectures l
+             LEFT JOIN classes c ON l.class_id=c.id
+             WHERE l.is_active=1 AND ((l.scope='class' AND l.class_id=? AND c.is_active=1) OR l.scope='all')"""
+    params: List[Any] = [student["class_id"]]
+    if subject.strip():
+        sql += " AND LOWER(l.subject)=LOWER(?)"
+        params.append(subject.strip())
+    if status.strip() and status.strip().lower() in ALLOWED_LECTURE_STATUSES:
+        sql += " AND l.status=?"
+        params.append(status.strip().lower())
+    if q.strip():
+        like = f"%{q.strip()}%"
+        sql += " AND (l.title LIKE ? OR l.description LIKE ? OR l.subject LIKE ? OR l.author_name LIKE ?)"
+        params.extend([like, like, like, like])
+    sql += " ORDER BY CASE l.status WHEN 'live' THEN 0 WHEN 'upcoming' THEN 1 ELSE 2 END, l.id DESC LIMIT 200"
+    with get_conn() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return {"status": "ok", "lectures": [_serialize_lecture(r) for r in rows]}
+
+

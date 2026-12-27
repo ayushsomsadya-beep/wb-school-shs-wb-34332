@@ -278,11 +278,29 @@ CREATE TABLE IF NOT EXISTS pdf_records (
     title TEXT DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS lectures (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    class_id INTEGER REFERENCES classes(id) ON DELETE CASCADE,
+    scope TEXT NOT NULL DEFAULT 'class' CHECK (scope IN ('class', 'all')),
+    subject TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    youtube_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'recorded' CHECK (status IN ('recorded', 'live', 'upcoming')),
+    author_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    author_name TEXT NOT NULL,
+    author_post TEXT NOT NULL,
+    created_at_ist TEXT NOT NULL,
+    updated_at_ist TEXT NOT NULL,
+    is_active INTEGER NOT NULL DEFAULT 1
+);
+
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_routines_teacher_day ON routines(teacher_id, day_of_week, period_no);
 CREATE INDEX IF NOT EXISTS idx_attendance_date_student ON attendance(date, student_id);
 CREATE INDEX IF NOT EXISTS idx_remarks_student ON student_remarks(student_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_diary_class_date ON diary_entries(class_id, entry_date DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_lectures_class_id ON lectures(class_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_chats_pair ON student_teacher_chats(student_id, teacher_id, id);
 CREATE INDEX IF NOT EXISTS idx_mdm_photos_date ON mdm_photos(date DESC, id DESC);
 """
@@ -306,6 +324,9 @@ def ensure_db_ready(session_label: Optional[str] = None) -> Path:
                 has_tbl = conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mdm_photos'"
                 ).fetchone()
+                has_lectures = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lectures'"
+                ).fetchone()
                 has_settings = conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='school_settings'"
                 ).fetchone()
@@ -313,7 +334,7 @@ def ensure_db_ready(session_label: Optional[str] = None) -> Path:
                 p_cols = {r[1] for r in conn.execute("PRAGMA table_info(posts)").fetchall()} if has_settings else set()
             finally:
                 conn.close()
-            if not has_tbl or not has_settings or "student_uid" not in s_cols or "is_inspector" not in p_cols:
+            if not has_tbl or not has_lectures or not has_settings or "student_uid" not in s_cols or "is_inspector" not in p_cols:
                 init_db(target_db_path=db_path, session_label=lbl, sync_to_drive=True)
         return db_path
 

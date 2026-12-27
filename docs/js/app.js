@@ -110,6 +110,11 @@
     diaryEntries: [],
     diaryFilterClass: '',
     diaryFilterType: 'All',
+    lectures: [],
+    lectureFilterClass: '',
+    lectureFilterStatus: 'all',
+    lectureQuery: '',
+    activeLecturePreview: null,
     mdmPhotos: [],
     chatThreads: [],
     activeChatPair: null,
@@ -154,6 +159,11 @@
     state.diaryEntries = [];
     state.diaryFilterClass = '';
     state.diaryFilterType = 'All';
+    state.lectures = [];
+    state.lectureFilterClass = '';
+    state.lectureFilterStatus = 'all';
+    state.lectureQuery = '';
+    state.activeLecturePreview = null;
     state.mdmPhotos = [];
     state.chatThreads = [];
     state.activeChatPair = null;
@@ -701,7 +711,7 @@
         state.lastLoadedAt = Date.now();
         return;
       }
-      const [ov, pRes, tRes, cRes, sRes, pdfRes, dRes, mRes] = await Promise.all([
+      const [ov, pRes, tRes, cRes, sRes, pdfRes, dRes, lecRes, mRes] = await Promise.all([
         api('/api/dashboard/overview'),
         api('/api/posts'),
         api('/api/teachers'),
@@ -709,6 +719,7 @@
         api((isHead() && state.showArchivedStudents) ? '/api/students?include_archived=1' : '/api/students'),
         api('/api/pdfs'),
         api('/api/diary'),
+        api('/api/lectures'),
         api('/api/mdm/photos'),
       ]);
       state.stats = ov.stats || state.stats;
@@ -720,6 +731,7 @@
       state.students = sRes.students || [];
       state.pdfs = pdfRes.pdfs || [];
       state.diaryEntries = dRes.entries || [];
+      state.lectures = lecRes.lectures || [];
       state.mdmPhotos = mRes.photos || [];
       if (!state.routineClassId && state.classes.length) state.routineClassId = state.classes[0].id;
       if (isHead()) {
@@ -1178,6 +1190,7 @@
           { id: 'teachers', label: 'Posts & Teachers', count: state.teachers.length },
           { id: 'students', label: 'Classes & Students', count: state.students.length },
           { id: 'diary', label: 'Class Diary', count: state.diaryEntries.length },
+          { id: 'lectures', label: 'Lectures', count: state.lectures.length },
           { id: 'chats', label: 'Student Chats', count: state.chatThreads.length },
           { id: 'mdmphotos', label: 'MDM Photos', count: state.mdmPhotos.length },
           { id: 'operations', label: 'Routine & Ops' },
@@ -1236,7 +1249,7 @@
   function renderTopbar() {
     const names = {
       overview: 'Overview', assistant: 'AI Assistant', teachers: 'Posts, Teachers & Accounts',
-      students: 'Classes & Students', diary: 'Class Diary (CW / HW)', chats: '1-to-1 Student Chats',
+      students: 'Classes & Students', diary: 'Class Diary (CW / HW)', lectures: 'Class Lectures (YouTube)', chats: '1-to-1 Student Chats',
       mdmphotos: 'MDM Photo Gallery', inspector: 'Inspector Oversight (Read-Only)',
       operations: 'Manual Routine & Operations',
       pdfs: 'PDF Archive', sessions: 'Sessions & Read-Only Archive', audit: 'Activity History (Silent Log)',
@@ -1287,6 +1300,7 @@
     else if (state.activeView === 'teachers') renderTeachers(main);
     else if (state.activeView === 'students') renderStudents(main);
     else if (state.activeView === 'diary') renderDiaryStaff(main);
+    else if (state.activeView === 'lectures') renderLecturesStaff(main);
     else if (state.activeView === 'chats') renderChatsStaff(main);
     else if (state.activeView === 'mdmphotos') renderMdmPhotosStaff(main);
     else if (state.activeView === 'operations') renderOperations(main);
@@ -2160,6 +2174,267 @@
         catch (ex) { toast(ex.message, 'err'); }
       };
     });
+  }
+
+  // ==========================================================================
+  // LECTURES (Unlisted / Public YouTube Embeds w/ Thumbnails — Zero Drive Upload!)
+  // ==========================================================================
+  const LECTURE_PLAY_SVG = '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
+
+  function lectureStatusLabel(st) {
+    if (st === 'live') return 'Live Now';
+    if (st === 'upcoming') return 'Upcoming';
+    return 'Recorded';
+  }
+
+  function canManageLecture(lec) {
+    return isHead() || (state.user && Number(lec.author_user_id) === Number(state.user.id));
+  }
+
+  function renderLecturesStaff(main) {
+    const classOpts = (selectedVal, includeWholeSchool) => `
+      ${includeWholeSchool ? `<option value="__all__" ${selectedVal === '__all__' ? 'selected' : ''}>Whole School (All Classes)</option>` : ''}
+      ${state.classes.map((c) => `<option value="${c.id}" ${String(selectedVal) === String(c.id) ? 'selected' : ''}>${esc(c.class_name)}-${esc(c.section)}</option>`).join('')}`;
+
+    const buildGrid = () => {
+      const qLow = state.lectureQuery.toLowerCase();
+      const filtered = state.lectures.filter((l) => {
+        if (state.lectureFilterClass === 'all' && l.scope !== 'all') return false;
+        if (state.lectureFilterClass && state.lectureFilterClass !== 'all' && (l.scope !== 'class' || String(l.class_id) !== String(state.lectureFilterClass))) return false;
+        if (state.lectureFilterStatus !== 'all' && l.status !== state.lectureFilterStatus) return false;
+        if (qLow && !`${l.title} ${l.description} ${l.subject} ${l.author_name} ${l.class_label}`.toLowerCase().includes(qLow)) return false;
+        return true;
+      });
+      if (!filtered.length) {
+        return '<p style="font-size:13px;color:var(--bone-soft);">No lectures added yet. Paste an unlisted or public YouTube link above to get started.</p>';
+      }
+      return `<div class="lecture-grid">${filtered.map((l) => {
+        const st = l.status || 'recorded';
+        const dt = String(l.created_at_ist || '').slice(0, 10);
+        const editable = canManageLecture(l);
+        return `
+          <article class="lecture-card">
+            <button type="button" class="lecture-thumb-btn" data-lec-watch="${l.id}" aria-label="Preview ${esc(l.title)}">
+              <img class="lecture-thumb" src="${esc(l.thumbnail_url)}" alt="${esc(l.title)}" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';" />
+              <div class="lecture-thumb-fallback" style="display:none;">Video Lecture</div>
+              <span class="lecture-status-pill lecture-status-pill--${esc(st)}">${esc(lectureStatusLabel(st))}</span>
+              <span class="lecture-play-badge">${LECTURE_PLAY_SVG}</span>
+            </button>
+            <div class="lecture-card-body">
+              <h3 class="lecture-card-title">${esc(l.title)}</h3>
+              ${l.description ? `<p class="lecture-card-desc">${esc(l.description)}</p>` : ''}
+              <div class="lecture-card-meta">
+                <span class="chip chip--lilac">${esc(l.class_label)}</span>
+                ${l.subject ? `<span class="chip chip--sand">${esc(l.subject)}</span>` : ''}
+                <span>${esc(l.author_name)}</span>
+                ${dt ? `<span class="mono">${esc(dt)}</span>` : ''}
+              </div>
+              <div class="lecture-card-actions">
+                <button type="button" class="btn btn--sm btn--soil" data-lec-watch="${l.id}">Watch</button>
+                ${editable ? `
+                  <button type="button" class="btn btn--sm btn--outline-dark" data-lec-edit="${l.id}">Edit</button>
+                  <button type="button" class="btn btn--sm btn--oxblood" data-lec-del="${l.id}">Delete</button>
+                ` : ''}
+              </div>
+            </div>
+          </article>`;
+      }).join('')}</div>`;
+    };
+
+    const active = state.activeLecturePreview && state.lectures.find((x) => Number(x.id) === Number(state.activeLecturePreview.id));
+
+    main.innerHTML = `
+      <div class="stack-md">
+        <div id="staff-lecture-player-slot">${active ? `
+          <div class="lecture-player-card">
+            <div class="row-between" style="flex-wrap:wrap;gap:8px;">
+              <div>
+                <div class="row-wrap" style="gap:8px;">
+                  <span class="lecture-status-pill lecture-status-pill--${esc(active.status || 'recorded')}" style="position:static;">${esc(lectureStatusLabel(active.status || 'recorded'))}</span>
+                  <span class="chip chip--lilac">${esc(active.class_label)}</span>
+                  ${active.subject ? `<span class="chip chip--sand">${esc(active.subject)}</span>` : ''}
+                </div>
+                <h2 style="font-size:19px;font-weight:600;color:var(--paper);margin:8px 0 0;">${esc(active.title)}</h2>
+              </div>
+              <button type="button" class="btn btn--sm btn--outline" id="lec-preview-close">Close</button>
+            </div>
+            <div class="lecture-player-wrap">
+              <iframe src="${esc(active.embed_url)}" title="${esc(active.title)}" referrerpolicy="strict-origin-when-cross-origin" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen></iframe>
+            </div>
+            ${active.description ? `<p style="font-size:13.5px;line-height:1.55;color:var(--bone-soft);margin:0;white-space:pre-line;">${esc(active.description)}</p>` : ''}
+            <div style="font-size:12px;color:var(--bone-soft);border-top:1px solid var(--hairline);padding-top:8px;">Posted by <strong>${esc(active.author_name)}</strong> (${esc(active.author_post)}) · <span class="mono">${esc(String(active.created_at_ist || '').slice(0, 16))}</span></div>
+          </div>` : ''}
+        </div>
+
+        <div class="surface surface-paper stack-sm">
+          <div>
+            <h1 style="font-size:22px;font-weight:600;color:var(--soil);">Post YouTube Lecture</h1>
+            <p style="font-size:12.5px;color:var(--soil-soft);">Paste any <strong>Unlisted</strong> or <strong>Public</strong> YouTube link (from any channel). Videos play directly inside the Student Portal with thumbnail &amp; description — <strong>zero Drive storage used</strong>.</p>
+          </div>
+          ${(state.classes.length || isHead()) ? `
+            <form id="lec-form" class="stack-sm">
+              <div class="grid-3">
+                <div class="field"><label for="lec-cls">Class &amp; Section *</label><select id="lec-cls" class="select" required>${classOpts(state.classes.length ? state.classes[0].id : (isHead() ? '__all__' : ''), isHead())}</select></div>
+                <div class="field"><label for="lec-sub">Subject</label><input id="lec-sub" class="input" maxlength="80" placeholder="Mathematics, Physics…" /></div>
+                <div class="field"><label for="lec-status">Status</label><select id="lec-status" class="select"><option value="recorded">Recorded</option><option value="live">Live Now</option><option value="upcoming">Upcoming</option></select></div>
+              </div>
+              <div class="grid-2">
+                <div class="field"><label for="lec-title">Lecture Title *</label><input id="lec-title" class="input" maxlength="160" required placeholder="Chapter 4: Quadratic Equations" /></div>
+                <div class="field"><label for="lec-url">YouTube Video Link *</label><input id="lec-url" class="input mono" required placeholder="https://youtu.be/... or https://www.youtube.com/watch?v=..." /></div>
+              </div>
+              <div class="field"><label for="lec-desc">Description</label><textarea id="lec-desc" class="input" rows="2" maxlength="2000" placeholder="Topics covered, homework notes, or timestamps"></textarea></div>
+              <div class="row-wrap" style="justify-content:flex-end;">
+                ${splitCta('Publish Lecture', 'soil', 'type="submit"')}
+              </div>
+            </form>` : '<p style="font-size:13px;color:var(--soil-soft);">Create at least one Class &amp; Section under Classes &amp; Students before posting lectures.</p>'}
+        </div>
+
+        <div class="surface surface-moss stack-sm">
+          <div class="row-between" style="flex-wrap:wrap;gap:8px;">
+            <h2 style="font-size:20px;font-weight:600;color:var(--paper);">Published Lectures (${state.lectures.length})</h2>
+            <button type="button" id="lec-refresh" class="btn btn--sm btn--chartreuse">Refresh</button>
+          </div>
+          <div class="row-wrap">
+            <select id="lec-filter-cls" class="select" style="max-width:200px;">
+              <option value="">All Classes &amp; Sections</option>
+              <option value="all" ${state.lectureFilterClass === 'all' ? 'selected' : ''}>Whole School</option>
+              ${state.classes.map((c) => `<option value="${c.id}" ${String(state.lectureFilterClass) === String(c.id) ? 'selected' : ''}>${esc(c.class_name)}-${esc(c.section)}</option>`).join('')}
+            </select>
+            <select id="lec-filter-status" class="select" style="max-width:160px;">
+              <option value="all" ${state.lectureFilterStatus === 'all' ? 'selected' : ''}>All Status</option>
+              <option value="live" ${state.lectureFilterStatus === 'live' ? 'selected' : ''}>Live Now</option>
+              <option value="upcoming" ${state.lectureFilterStatus === 'upcoming' ? 'selected' : ''}>Upcoming</option>
+              <option value="recorded" ${state.lectureFilterStatus === 'recorded' ? 'selected' : ''}>Recorded</option>
+            </select>
+            <input id="lec-search" class="input" style="max-width:240px;" value="${esc(state.lectureQuery)}" placeholder="Search title, subject…" />
+          </div>
+          <div id="lec-grid">${buildGrid()}</div>
+        </div>
+      </div>`;
+
+    const bindCardActions = () => {
+      main.querySelectorAll('[data-lec-watch]').forEach((el) => {
+        el.onclick = () => {
+          const lec = state.lectures.find((x) => Number(x.id) === Number(el.dataset.lecWatch));
+          if (!lec) return;
+          state.activeLecturePreview = lec;
+          renderLecturesStaff(main);
+          const slot = document.getElementById('staff-lecture-player-slot');
+          if (slot) slot.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        };
+      });
+      main.querySelectorAll('[data-lec-edit]').forEach((el) => {
+        el.onclick = () => {
+          const lec = state.lectures.find((x) => Number(x.id) === Number(el.dataset.lecEdit));
+          if (!lec) return;
+          const curTarget = lec.scope === 'all' ? '__all__' : String(lec.class_id);
+          const selOpts = [];
+          if (isHead()) selOpts.push({ value: '__all__', label: 'Whole School (All Classes)' });
+          state.classes.forEach((c) => selOpts.push({ value: String(c.id), label: `${c.class_name}-${c.section}` }));
+          openModal({
+            title: `Edit Lecture: ${lec.title}`,
+            fields: [
+              { name: 'target', label: 'Class & Section *', type: 'select', value: curTarget, options: selOpts, required: true },
+              { name: 'subject', label: 'Subject', value: lec.subject || '' },
+              { name: 'status', label: 'Status', type: 'select', value: lec.status || 'recorded', options: [{ value: 'recorded', label: 'Recorded' }, { value: 'live', label: 'Live Now' }, { value: 'upcoming', label: 'Upcoming' }] },
+              { name: 'title', label: 'Lecture Title *', value: lec.title, required: true },
+              { name: 'youtube_url', label: 'New YouTube Link (leave blank to keep current)', value: '', mono: true },
+              { name: 'description', label: 'Description', value: lec.description || '' },
+            ],
+            submitLabel: 'Save Changes',
+            onSubmit: async (vals) => {
+              const isAll = vals.target === '__all__';
+              const payload = {
+                scope: isAll ? 'all' : 'class',
+                class_id: isAll ? null : Number(vals.target),
+                subject: (vals.subject || '').trim(),
+                status: vals.status || 'recorded',
+                title: (vals.title || '').trim(),
+                description: (vals.description || '').trim(),
+              };
+              if ((vals.youtube_url || '').trim()) payload.youtube_url = vals.youtube_url.trim();
+              const res = await api(`/api/lectures/${lec.id}`, { method: 'PATCH', body: JSON.stringify(payload) });
+              if (state.activeLecturePreview && Number(state.activeLecturePreview.id) === Number(lec.id)) {
+                state.activeLecturePreview = res.lecture;
+              }
+              await loadWorkspaceData();
+              toast('Lecture updated.', 'ok');
+              renderLecturesStaff(main);
+            },
+          });
+        };
+      });
+      main.querySelectorAll('[data-lec-del]').forEach((el) => {
+        el.onclick = () => {
+          const lec = state.lectures.find((x) => Number(x.id) === Number(el.dataset.lecDel));
+          if (!lec) return;
+          openConfirmModal(
+            `Delete "${lec.title}"?`,
+            'This hides the lecture from students right away. The original YouTube video is not affected.',
+            'Delete Lecture',
+            async () => {
+              await api(`/api/lectures/${lec.id}`, { method: 'DELETE' });
+              if (state.activeLecturePreview && Number(state.activeLecturePreview.id) === Number(lec.id)) {
+                state.activeLecturePreview = null;
+              }
+              await loadWorkspaceData();
+              toast('Lecture removed.', 'ok');
+              renderLecturesStaff(main);
+            },
+          );
+        };
+      });
+    };
+    bindCardActions();
+
+    const closeBtn = document.getElementById('lec-preview-close');
+    if (closeBtn) closeBtn.onclick = () => { state.activeLecturePreview = null; renderLecturesStaff(main); };
+    document.getElementById('lec-refresh').onclick = async () => {
+      try { state.lectures = (await api('/api/lectures')).lectures || []; } catch (ex) { toast(ex.message, 'err'); }
+      renderLecturesStaff(main);
+    };
+    document.getElementById('lec-filter-cls').onchange = (e) => {
+      state.lectureFilterClass = e.target.value;
+      document.getElementById('lec-grid').innerHTML = buildGrid();
+      bindCardActions();
+    };
+    document.getElementById('lec-filter-status').onchange = (e) => {
+      state.lectureFilterStatus = e.target.value;
+      document.getElementById('lec-grid').innerHTML = buildGrid();
+      bindCardActions();
+    };
+    document.getElementById('lec-search').oninput = (e) => {
+      state.lectureQuery = e.target.value;
+      document.getElementById('lec-grid').innerHTML = buildGrid();
+      bindCardActions();
+    };
+
+    const form = document.getElementById('lec-form');
+    if (form) form.onsubmit = async (e) => {
+      e.preventDefault();
+      const btn = form.querySelector('button[type="submit"]');
+      const rawTarget = document.getElementById('lec-cls').value;
+      const isAll = rawTarget === '__all__';
+      await withBusy(btn, async () => {
+        try {
+          await api('/api/lectures', {
+            method: 'POST',
+            body: JSON.stringify({
+              scope: isAll ? 'all' : 'class',
+              class_id: isAll ? null : Number(rawTarget),
+              subject: document.getElementById('lec-sub').value.trim(),
+              status: document.getElementById('lec-status').value,
+              title: document.getElementById('lec-title').value.trim(),
+              youtube_url: document.getElementById('lec-url').value.trim(),
+              description: document.getElementById('lec-desc').value.trim(),
+            }),
+          });
+          await loadWorkspaceData();
+          toast('Lecture published.', 'ok');
+          renderLecturesStaff(main);
+        } catch (ex) { toast(ex.message, 'err'); }
+      });
+    };
   }
 
   function renderChatsStaff(main) {

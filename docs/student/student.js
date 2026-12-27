@@ -52,11 +52,16 @@
     student: null,
     school: null,
     session: '',
-    activeView: 'diary', // diary | chat | mdm | attendance | timetable | notices
+    activeView: 'diary', // diary | lectures | chat | mdm | attendance | timetable | notices
     diaryEntries: [],
     diarySub: 'All',
     diaryType: 'All',
     diaryQuery: '',
+    lectures: [],
+    lectureSub: 'All',
+    lectureStatus: 'all',
+    lectureQuery: '',
+    activeLecture: null,
     teachers: [],
     activeTeacherId: null,
     chatMessages: [],
@@ -90,6 +95,11 @@
     state.diarySub = 'All';
     state.diaryType = 'All';
     state.diaryQuery = '';
+    state.lectures = [];
+    state.lectureSub = 'All';
+    state.lectureStatus = 'all';
+    state.lectureQuery = '';
+    state.activeLecture = null;
     state.teachers = [];
     state.activeTeacherId = null;
     state.chatMessages = [];
@@ -234,8 +244,9 @@
   }
 
   async function loadAllData() {
-    const [dRes, tRes, mRes, aRes, ttRes, nRes] = await Promise.all([
+    const [dRes, lRes, tRes, mRes, aRes, ttRes, nRes] = await Promise.all([
       api('/api/student/diary'),
+      api('/api/student/lectures'),
       api('/api/student/teachers'),
       api('/api/student/mdm-photos'),
       api('/api/student/attendance'),
@@ -243,6 +254,7 @@
       api('/api/student/notices'),
     ]);
     state.diaryEntries = dRes.entries || [];
+    state.lectures = lRes.lectures || [];
     state.teachers = tRes.teachers || [];
     state.mdmPhotos = mRes.photos || [];
     state.attendance = aRes;
@@ -329,6 +341,7 @@
   function renderSidebar() {
     const items = [
       ['diary', 'Class Diary (CW / HW)'],
+      ['lectures', 'Lectures'],
       ['chat', 'Teacher Chat'],
       ['mdm', 'MDM Photos'],
       ['attendance', 'My Attendance'],
@@ -355,6 +368,8 @@
         document.getElementById('st-shell').classList.remove('is-mobile-open');
         if (state.activeView === 'diary') {
           try { state.diaryEntries = (await api('/api/student/diary')).entries || []; } catch (_) {}
+        } else if (state.activeView === 'lectures') {
+          try { state.lectures = (await api('/api/student/lectures')).lectures || []; } catch (_) {}
         } else if (state.activeView === 'chat') {
           try { state.teachers = (await api('/api/student/teachers')).teachers || []; } catch (_) {}
           if (!state.activeTeacherId && state.teachers.length) state.activeTeacherId = state.teachers[0].id;
@@ -418,6 +433,7 @@
     revokeBlobUrls();
     const main = document.getElementById('st-main');
     if (state.activeView === 'diary') renderDiary(main);
+    else if (state.activeView === 'lectures') renderLectures(main);
     else if (state.activeView === 'chat') renderChat(main);
     else if (state.activeView === 'mdm') renderMdm(main);
     else if (state.activeView === 'attendance') renderAttendance(main);
@@ -655,6 +671,149 @@
           </table>
         </div>
       </div>`;
+  }
+
+  const PLAY_SVG = '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
+
+  function lectureStatusLabel(st) {
+    if (st === 'live') return 'Live Now';
+    if (st === 'upcoming') return 'Upcoming';
+    return 'Recorded';
+  }
+
+  function renderLectures(main) {
+    const subjects = ['All', ...Array.from(new Set(state.lectures.map((l) => l.subject).filter(Boolean)))];
+    const buildGrid = () => {
+      const qLow = state.lectureQuery.toLowerCase();
+      const filtered = state.lectures.filter((l) =>
+        (state.lectureSub === 'All' || l.subject === state.lectureSub)
+        && (state.lectureStatus === 'all' || l.status === state.lectureStatus)
+        && (!qLow || `${l.title} ${l.description} ${l.subject} ${l.author_name}`.toLowerCase().includes(qLow))
+      );
+      if (!filtered.length) {
+        return '<p style="font-size:13px;color:var(--bone-soft);">No lectures posted for your class yet.</p>';
+      }
+      return `<div class="lecture-grid">${filtered.map((l) => {
+        const st = l.status || 'recorded';
+        const dt = String(l.created_at_ist || '').slice(0, 10);
+        return `
+          <article class="lecture-card">
+            <button type="button" class="lecture-thumb-btn" data-lwatch="${l.id}" aria-label="Watch ${esc(l.title)}">
+              <img class="lecture-thumb" src="${esc(l.thumbnail_url)}" alt="${esc(l.title)}" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';" />
+              <div class="lecture-thumb-fallback" style="display:none;">Video Lecture</div>
+              <span class="lecture-status-pill lecture-status-pill--${esc(st)}">${esc(lectureStatusLabel(st))}</span>
+              <span class="lecture-play-badge">${PLAY_SVG}</span>
+            </button>
+            <div class="lecture-card-body">
+              <h3 class="lecture-card-title">${esc(l.title)}</h3>
+              ${l.description ? `<p class="lecture-card-desc">${esc(l.description)}</p>` : ''}
+              <div class="lecture-card-meta">
+                ${l.subject ? `<span class="chip chip--sand">${esc(l.subject)}</span>` : ''}
+                <span>${esc(l.author_name)}</span>
+                ${dt ? `<span class="mono">${esc(dt)}</span>` : ''}
+              </div>
+              <div class="lecture-card-actions">
+                <button type="button" class="btn btn--sm btn--soil" data-lwatch="${l.id}">Watch</button>
+              </div>
+            </div>
+          </article>`;
+      }).join('')}</div>`;
+    };
+
+    const active = state.activeLecture && state.lectures.find((x) => Number(x.id) === Number(state.activeLecture.id));
+    main.innerHTML = `
+      <div class="stack-md">
+        <div id="st-lecture-player-slot">${active ? `
+          <div class="lecture-player-card">
+            <div class="row-between" style="flex-wrap:wrap;gap:8px;">
+              <div>
+                <div class="row-wrap" style="gap:8px;">
+                  <span class="lecture-status-pill lecture-status-pill--${esc(active.status || 'recorded')}" style="position:static;">${esc(lectureStatusLabel(active.status || 'recorded'))}</span>
+                  ${active.subject ? `<span class="chip chip--sand">${esc(active.subject)}</span>` : ''}
+                </div>
+                <h2 style="font-size:19px;font-weight:600;color:var(--paper);margin:8px 0 0;">${esc(active.title)}</h2>
+              </div>
+              <div class="row-wrap">
+                <button type="button" class="btn btn--sm btn--chartreuse" id="slp-doubt">Ask Doubt in Chat</button>
+                <button type="button" class="btn btn--sm btn--outline" id="slp-close">Close</button>
+              </div>
+            </div>
+            <div class="lecture-player-wrap">
+              <iframe src="${esc(active.embed_url)}" title="${esc(active.title)}" referrerpolicy="strict-origin-when-cross-origin" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen></iframe>
+            </div>
+            ${active.description ? `<p style="font-size:13.5px;line-height:1.55;color:var(--bone-soft);margin:0;white-space:pre-line;">${esc(active.description)}</p>` : ''}
+            <div style="font-size:12px;color:var(--bone-soft);border-top:1px solid var(--hairline);padding-top:8px;">Posted by <strong>${esc(active.author_name)}</strong> (${esc(active.author_post)}) · ${esc(active.class_label)} · <span class="mono">${esc(String(active.created_at_ist || '').slice(0, 16))}</span></div>
+          </div>` : ''}
+        </div>
+
+        <div class="surface surface-moss stack-sm">
+          <div class="row-between" style="flex-wrap:wrap;gap:8px;">
+            <div>
+              <h1 style="font-size:22px;font-weight:600;color:var(--paper);">Class Lectures</h1>
+              <p style="font-size:12.5px;color:var(--bone-soft);">Watch live and recorded lessons right here inside the app. Ask doubts in Teacher Chat.</p>
+            </div>
+            <button type="button" id="sl-refresh" class="btn btn--sm btn--chartreuse">Refresh</button>
+          </div>
+          <div class="row-wrap">
+            <select id="sl-status" class="select" style="max-width:160px;">
+              <option value="all" ${state.lectureStatus === 'all' ? 'selected' : ''}>All Status</option>
+              <option value="live" ${state.lectureStatus === 'live' ? 'selected' : ''}>Live Now</option>
+              <option value="upcoming" ${state.lectureStatus === 'upcoming' ? 'selected' : ''}>Upcoming</option>
+              <option value="recorded" ${state.lectureStatus === 'recorded' ? 'selected' : ''}>Recorded</option>
+            </select>
+            <input id="sl-search" class="input" style="max-width:260px;" value="${esc(state.lectureQuery)}" placeholder="Search lectures…" />
+          </div>
+          <div class="pill-strip">
+            ${subjects.map((sub) => `<button type="button" class="filter-pill ${state.lectureSub === sub ? 'is-active' : ''}" data-slsub="${esc(sub)}">${esc(sub)}</button>`).join('')}
+          </div>
+          <div id="sl-grid">${buildGrid()}</div>
+        </div>
+      </div>`;
+
+    const bindWatch = () => {
+      main.querySelectorAll('[data-lwatch]').forEach((el) => {
+        el.onclick = () => {
+          const lec = state.lectures.find((x) => Number(x.id) === Number(el.dataset.lwatch));
+          if (!lec) return;
+          state.activeLecture = lec;
+          renderLectures(main);
+          const slot = document.getElementById('st-lecture-player-slot');
+          if (slot) slot.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        };
+      });
+    };
+    bindWatch();
+    const closeBtn = document.getElementById('slp-close');
+    if (closeBtn) closeBtn.onclick = () => { state.activeLecture = null; renderLectures(main); };
+    const doubtBtn = document.getElementById('slp-doubt');
+    if (doubtBtn) doubtBtn.onclick = async () => {
+      state.activeLecture = null;
+      state.activeView = 'chat';
+      try { state.teachers = (await api('/api/student/teachers')).teachers || []; } catch (_) {}
+      if (!state.activeTeacherId && state.teachers.length) state.activeTeacherId = state.teachers[0].id;
+      if (state.activeTeacherId) await loadChat(state.activeTeacherId);
+      render();
+    };
+    document.getElementById('sl-refresh').onclick = async () => {
+      try { state.lectures = (await api('/api/student/lectures')).lectures || []; } catch (ex) { toast(ex.message, 'err'); }
+      renderLectures(main);
+    };
+    document.getElementById('sl-status').onchange = (e) => {
+      state.lectureStatus = e.target.value;
+      document.getElementById('sl-grid').innerHTML = buildGrid();
+      bindWatch();
+    };
+    document.getElementById('sl-search').oninput = (e) => {
+      state.lectureQuery = e.target.value;
+      document.getElementById('sl-grid').innerHTML = buildGrid();
+      bindWatch();
+    };
+    main.querySelectorAll('[data-slsub]').forEach((b) => {
+      b.onclick = () => {
+        state.lectureSub = b.dataset.slsub;
+        renderLectures(main);
+      };
+    });
   }
 
   function renderNotices(main) {
