@@ -1,7 +1,7 @@
 /* ==========================================================================
-   WB School AI Manager v2 — Frontend (English Only · Loam o03 · Zero Cache)
-   Choices locked in USER_CHOICES_CHECKLIST.md (Q1–Q14).
-   Zero localStorage · Zero offline SW cache · Token in tab-only sessionStorage.
+   The Learners Group — Staff Frontend (English Only · Loam o03 + 20 Themes)
+   Persistent login (localStorage, never expires until logout / new session).
+   Zero offline SW cache · Zero tracking · Choices locked in USER_CHOICES_CHECKLIST.md.
    ========================================================================== */
 (function () {
   'use strict';
@@ -27,16 +27,40 @@
   const ICO_CHECK = '<span class="ico ico--sm" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span>';
   const ICO_CLIP = '<span class="ico ico--sm" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></span>';
 
-  // Clean up any legacy localStorage keys while preserving theme preference ONLY (wbs_theme)
+  // Clean up any unknown localStorage keys while preserving ONLY allowed persistent keys
+  const KEEP_LS_KEYS = ['wbs_theme', 'wbs_token', 'wbs_school_code', 'wbs_st_token', 'wbs_st_school'];
   try {
     Object.keys(localStorage).forEach((k) => {
-      if (k !== 'wbs_theme') localStorage.removeItem(k);
+      if (!KEEP_LS_KEYS.includes(k)) localStorage.removeItem(k);
     });
   } catch (_) {}
 
+  function readPersist(k) {
+    try {
+      const v = localStorage.getItem(k);
+      if (v) return v;
+    } catch (_) {}
+    try {
+      const leg = sessionStorage.getItem(k);
+      if (leg) {
+        try { localStorage.setItem(k, leg); } catch (_) {}
+        return leg;
+      }
+    } catch (_) {}
+    return '';
+  }
+  function writePersist(k, v) {
+    try { localStorage.setItem(k, v); } catch (_) {}
+    try { sessionStorage.removeItem(k); } catch (_) {}
+  }
+  function removePersist(k) {
+    try { localStorage.removeItem(k); } catch (_) {}
+    try { sessionStorage.removeItem(k); } catch (_) {}
+  }
+
   const state = {
-    token: sessionStorage.getItem('wbs_token') || '', // Tab-only token (Q9: Option B)
-    schoolCode: (sessionStorage.getItem('wbs_school_code') || '').toUpperCase(),
+    token: readPersist('wbs_token'),
+    schoolCode: readPersist('wbs_school_code').toUpperCase(),
     setupToken: sessionStorage.getItem('wbs_setup_token') || '',
     authMode: 'login', // login | register
     user: null,
@@ -132,7 +156,7 @@
     state.pendingApprovals = [];
     state.toolTrace = [];
     state.sessionPdfs = [];
-    try { sessionStorage.removeItem('wbs_token'); } catch (_) {}
+    removePersist('wbs_token');
   }
 
   function esc(v) {
@@ -449,7 +473,7 @@
     const schoolParam = normalizeSchoolCode(params.get('school') || '');
     if (schoolParam) {
       state.schoolCode = schoolParam;
-      sessionStorage.setItem('wbs_school_code', schoolParam);
+      writePersist('wbs_school_code', schoolParam);
     }
     const drv = params.get('drive');
     if (drv || hashSetupTok) {
@@ -598,7 +622,7 @@
           state.user = me.user;
           if (me.school_code) {
             state.schoolCode = me.school_code;
-            sessionStorage.setItem('wbs_school_code', state.schoolCode);
+            writePersist('wbs_school_code', state.schoolCode);
           }
           state.currentSession = me.current_session || state.currentSession;
           state.setupRequired = false;
@@ -709,6 +733,7 @@
       else renderLogin(authEl);
     }
     if (window.WBThemes) window.WBThemes.syncTriggerButtons();
+    if (window.WBPWA) window.WBPWA.syncInstallButtons();
   }
 
   // ==========================================================================
@@ -718,8 +743,9 @@
     el.innerHTML = `
       <div class="auth-box stack-md">
         <div class="row-between">
-          <div class="brand-lockup"><img class="brand-mark" src="./icons/logo-mark.png" alt="School Manager logo" /><div class="brand-wordmark">wb school ai</div></div>
+          <div class="brand-lockup"><img class="brand-mark" src="./icons/logo-mark.png" alt="The Learners Group logo" /><div class="brand-wordmark">the learners group</div></div>
           <div class="row-wrap">
+            <button type="button" class="btn--install" data-install-trigger hidden>Add to Home Screen</button>
             <button type="button" class="btn--theme" data-theme-trigger>Theme</button>
             <span class="chip chip--lilac">Private workspace</span>
           </div>
@@ -767,9 +793,9 @@
             body: JSON.stringify({ school_code: sc, username: document.getElementById('l-user').value.trim(), password: document.getElementById('l-pass').value }),
           });
           state.schoolCode = res.school_code || sc;
-          sessionStorage.setItem('wbs_school_code', state.schoolCode);
+          writePersist('wbs_school_code', state.schoolCode);
           state.token = res.access_token;
-          sessionStorage.setItem('wbs_token', state.token);
+          writePersist('wbs_token', state.token);
           state.user = res.user;
           await loadWorkspaceData();
           state.activeView = 'overview';
@@ -810,9 +836,10 @@
     el.innerHTML = `
       <div class="auth-box auth-box--wide stack-md">
         <div class="row-between" style="flex-wrap:wrap;gap:8px;">
-          <div class="brand-lockup"><img class="brand-mark" src="./icons/logo-mark.png" alt="School Manager logo" /><div class="brand-wordmark">wb school ai</div></div>
+          <div class="brand-lockup"><img class="brand-mark" src="./icons/logo-mark.png" alt="The Learners Group logo" /><div class="brand-wordmark">the learners group</div></div>
           <div class="row-wrap">
             <span class="chip chip--chartreuse">Register School · Admin Only</span>
+            <button type="button" class="btn--install" data-install-trigger hidden>Add to Home Screen</button>
             <button type="button" class="btn--theme" data-theme-trigger>Theme</button>
             <a class="btn btn--sm btn--outline" href="./privacy.html">Privacy policy</a>
             <button type="button" id="back-login-btn" class="btn btn--sm btn--outline">← Back to Sign In</button>
@@ -918,7 +945,7 @@
           return;
         }
         state.schoolCode = sc;
-        sessionStorage.setItem('wbs_school_code', sc);
+        writePersist('wbs_school_code', sc);
         window.location.href = buildRegisterDriveOAuthUrl(sc);
       } catch (ex) { msg.className = 'notice-box'; msg.hidden = false; msg.textContent = ex.message; }
     };
@@ -962,7 +989,7 @@
           state.setupToken = '';
           try { sessionStorage.removeItem('wbs_setup_token'); } catch (_) {}
           state.token = res.access_token;
-          sessionStorage.setItem('wbs_token', state.token);
+          writePersist('wbs_token', state.token);
           state.user = res.user;
           state.currentSession = res.current_session || state.currentSession;
           state.setupRequired = false;
@@ -1023,7 +1050,7 @@
     const initials = (state.user.full_name || 'U').split(' ').map((w) => w[0]).join('').slice(0, 2).toUpperCase();
     document.getElementById('sidebar').innerHTML = `
       <div class="row-between" style="padding:0 4px;">
-        <div class="brand-lockup"><img class="brand-mark brand-mark--sm" src="./icons/logo-mark.png" alt="School Manager logo" /><div class="brand-wordmark">wb school ai</div></div>
+        <div class="brand-lockup"><img class="brand-mark brand-mark--sm" src="./icons/logo-mark.png" alt="The Learners Group logo" /><div class="brand-wordmark">the learners group</div></div>
         <span class="chip chip--lilac">${esc(state.currentSession)}</span>
       </div>
       <div class="org-card">
@@ -1046,6 +1073,7 @@
           <div style="font-size:11px;color:var(--bone-faint);">${esc(state.user.post_name)}${isSuperAdmin() ? ' · Supreme' : isHead() ? ' · Head' : ''}</div>
         </div>
       </div>
+      <button type="button" class="btn--install" data-install-trigger hidden style="width:100%;">Add to Home Screen</button>
       <button type="button" id="logout-btn" class="btn btn--sm btn--oxblood" style="width:100%;">Sign Out</button>`;
 
     document.querySelectorAll('[data-nav]').forEach((b) => {

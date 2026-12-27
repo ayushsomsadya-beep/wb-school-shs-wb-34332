@@ -55,6 +55,24 @@ html[data-theme-mode="light"] .sidebar { border-color: transparent; }
   transition: background var(--dur-colour) var(--ease-ui), border-color var(--dur-colour) var(--ease-ui);
 }
 .btn--theme:hover { background: var(--sand); }
+.btn--install {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 13px;
+  border-radius: 9999px;
+  border: 1px solid var(--soil);
+  background: var(--chartreuse);
+  color: var(--soil);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.btn--install:hover { opacity: 0.90; }
 .btn--theme-dots { display: inline-flex; align-items: center; gap: 3px; }
 .btn--theme-dots i {
   width: 8px;

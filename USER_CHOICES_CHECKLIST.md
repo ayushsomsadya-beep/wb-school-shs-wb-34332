@@ -1,6 +1,6 @@
-# WB School AI Manager — Your Confirmed Choices Checklist
+# The Learners Group (formerly WB School AI Manager) — Your Confirmed Choices Checklist
 
-> **Status:** ✅ **ALL 46 DECISIONS LOCKED (Zero Assumptions)**  
+> **Status:** ✅ **ALL 51 DECISIONS LOCKED (Zero Assumptions)**  
 > Root-level single source of truth recording every option you selected.
 
 ---
@@ -68,6 +68,11 @@
 | **Q44** | AI Chat Rate Limit & Marks Entry Form | **Option A:** **`12/min` per-user** rate limit on `/api/ai/chat` + upgraded **roll-number student table** for Marks Entry (keeping optional *Quick JSON Paste* toggle). |
 | **Q45** | Student Edit, Archive/TC & Restore UI | **Option A:** Add `Edit`, `Archive / TC` (confirm modal; disables student login immediately), and `Restore` controls in `Classes & Students` for `Admin` / `HM` / `TIC`. |
 | **Q46** | Archived Diary & Chats Viewer | **Option A:** Expose read-only **`DIARY`** (`Admin`/`HM`/`TIC` + `SI`/`DI`) and **`CHATS`** (`Admin`/`HM`/`TIC` only, audit-logged as `ARCHIVE_CHAT_SAFETY_VIEW`; `403` for `SI`/`DI`) in `Sessions & Archive`. |
+| **Q47** | Mobile "Add to Home Screen" / Install Button | **Yes:** Show a clean **`Add to Home Screen` / `Install App`** button on Staff & Student portals (Android Chrome `beforeinstallprompt` + iOS Safari 2-step Share guide); auto-hides when installed or inside APK. |
+| **Q48** | App Branding (`The Learners Group`) | **Option A + B:** Rebrand website, Student Portal, Privacy Policy, Manifest & backend `/` status page to **`The Learners Group`** (`short_name`: **`Learners Group`**). Internal Drive folder `WB_School_AI/`, all existing schools (e.g., `AUDIT26`), PDF school-name headers, and the separate Android APK stay untouched. |
+| **Q49** | Persistent Login Across Restarts *(updates Q9)* | **Never expire automatically:** omit JWT `exp` (`verify_exp: False` while strictly verifying signature, `school_code`, `role`, `jti` revocation, `global_session_epoch`, `is_active`, and `session_version` / `student_sv`). Store login tokens + School Code + theme (`wbs_theme`) in **`localStorage`** so website, mobile PWA & PC installed PWA stay signed in until manual Sign Out, another active device login, password change/archive, or Admin Force Sign Out All Devices. *(All other data remains strictly uncached.)* |
+| **Q50** | Student Self-Service Change Password *(updates Q31)* | **Yes:** Students can change their own password (`6–64` chars, current password required) inside the Student Portal. Syncs both `bcrypt` login hash & AES-256-GCM encrypted stored copy so the new password **automatically appears to Admin/HM/TIC + that section's own CT** (stays hidden from other teachers & SI/DI). Bumps `student_sv` to sign out other devices while issuing a fresh token for the current device. |
+| **Q51** | 20 Themes + Inline PDF Viewer + Logo | Default **Loam o03** + 20 sharp WCAG AA themes (`120/120` pass) saved in `localStorage` (`wbs_theme`); inline PDF viewer inside Student Notices & Staff PDF Archive; new School Manager logo & PWA icons (`?v=3` cache-busted). |
 
 ---
 

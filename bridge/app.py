@@ -239,7 +239,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="WB School AI Manager (Multi-School SaaS)",
+    title="The Learners Group (Multi-School SaaS)",
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
@@ -343,7 +343,7 @@ async def index():
   <meta charset="utf-8" />
   <meta name="robots" content="noindex, nofollow, noarchive" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>WB School AI Manager</title>
+  <title>The Learners Group</title>
   <style>
     body {{ margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
             background:#1E2A27; color:#E0E0D6; font-family:-apple-system,BlinkMacSystemFont,sans-serif; }}
@@ -358,7 +358,7 @@ async def index():
 <body>
   <div class="card">
     <div class="pill"><span class="dot"></span>{st['status']} · Multi-School SaaS</div>
-    <h1>WB School AI Manager</h1>
+    <h1>The Learners Group</h1>
     <p>{html.escape(str(st['stage']))}</p>
   </div>
 </body>
@@ -614,7 +614,6 @@ def _issue_jwt(user_id: int, session_version: int, is_admin: bool, is_super_admi
         "is_admin": bool(is_admin),
         "is_super_admin": bool(is_super_admin),
         "iat": int(now.timestamp()),
-        "exp": int((now + datetime.timedelta(hours=TOKEN_EXP_HOURS)).timestamp()),
     }
     return jwt.encode(payload, store.get_jwt_secret(), algorithm="HS256")
 
@@ -663,7 +662,7 @@ async def get_current_user(request: Request):
     def _verify_user():
         with bind_tenant_store(store):
             try:
-                payload = jwt.decode(token, store.get_jwt_secret(), algorithms=["HS256"])
+                payload = jwt.decode(token, store.get_jwt_secret(), algorithms=["HS256"], options={"verify_exp": False})
             except jwt.ExpiredSignatureError:
                 raise HTTPException(status_code=401, detail="Session expired. Please sign in again.")
             except jwt.InvalidTokenError:
@@ -2973,7 +2972,6 @@ def _issue_student_jwt(student_id: int, student_sv: int, school_code: str) -> st
         "sv": int(student_sv),
         "ge": _get_global_epoch(),
         "iat": int(now.timestamp()),
-        "exp": int((now + datetime.timedelta(hours=TOKEN_EXP_HOURS)).timestamp()),
     }
     return jwt.encode(payload, store.get_jwt_secret(), algorithm="HS256")
 
@@ -3000,7 +2998,7 @@ async def get_current_student(request: Request):
     def _verify_student():
         with bind_tenant_store(store):
             try:
-                payload = jwt.decode(token, store.get_jwt_secret(), algorithms=["HS256"])
+                payload = jwt.decode(token, store.get_jwt_secret(), algorithms=["HS256"], options={"verify_exp": False})
             except Exception:
                 raise HTTPException(status_code=401, detail="Session expired. Please sign in again.")
             if payload.get("role") != "student" or normalize_school_code(payload.get("sc", "")) != sc:
@@ -3094,6 +3092,56 @@ def student_logout(student: dict = Depends(get_current_student)):
     with get_conn() as conn:
         conn.execute("INSERT OR IGNORE INTO revoked_tokens (jti, revoked_at) VALUES (?, ?)", (student["_jti"], now_ist_str()))
     return {"status": "ok"}
+
+
+@app.post("/api/student/auth/change-password")
+async def student_change_own_password(request: Request, student: dict = Depends(get_current_student)):
+    """Student self-service password change — syncs bcrypt hash + encrypted Admin/CT-visible copy."""
+    ip, ua = _client_meta(request)
+    body = await _read_json_obj(request)
+    cur_pw = str(body.get("current_password", ""))
+    new_pw = str(body.get("new_password", "")).strip()
+    if not cur_pw or not new_pw:
+        raise HTTPException(status_code=400, detail="Current password and new password are required.")
+    if len(new_pw) < 6 or len(new_pw) > 64:
+        raise HTTPException(status_code=400, detail="New password must be 6–64 characters.")
+    if new_pw == cur_pw:
+        raise HTTPException(status_code=400, detail="New password must be different from current password.")
+    _check_rate_limit(f"st_chpw:{student['school_code']}:{student['id']}", max_hits=6, window_sec=60)
+
+    def _run():
+        with get_conn() as conn:
+            row = conn.execute(
+                "SELECT id, name, student_uid, student_pw_hash, student_sv, is_active FROM students WHERE id=?",
+                (student["id"],),
+            ).fetchone()
+            if not row or not row["is_active"]:
+                raise HTTPException(status_code=401, detail="Student account is inactive.")
+            if not row["student_pw_hash"] or not _verify_password(cur_pw, row["student_pw_hash"]):
+                raise HTTPException(status_code=403, detail="Current password is incorrect.")
+            new_hash = _hash_password(new_pw)
+            ct_b64, nonce_b64 = _encrypt_token(new_pw, _student_aes_key())
+            new_sv = int(row["student_sv"] or 1) + 1
+            conn.execute(
+                """UPDATE students SET student_pw_hash=?, student_pw_enc=?, student_pw_nonce=?,
+                   student_sv=? WHERE id=?""",
+                (new_hash, ct_b64, nonce_b64, new_sv, row["id"]),
+            )
+            conn.execute("INSERT OR IGNORE INTO revoked_tokens (jti, revoked_at) VALUES (?, ?)", (student["_jti"], now_ist_str()))
+            # Never store plaintext password inside Audit Log!
+            log_audit(
+                {"id": None, "full_name": row["name"], "post_name": "Student"},
+                "STUDENT_SELF_PASSWORD_CHANGED",
+                f"{row['name']} ({row['student_uid']})",
+                after={"changed_by": "Student"},
+                ip_hint=ip,
+                device_hint=ua,
+                conn=conn,
+            )
+        fresh_tok = _issue_student_jwt(student["id"], new_sv, student["school_code"])
+        return {"status": "ok", "access_token": fresh_tok, "student_uid": student["student_uid"]}
+
+    return await asyncio.to_thread(_run)
 
 
 @app.get("/api/student/auth/me")

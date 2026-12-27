@@ -1,7 +1,7 @@
 {
-  "name": "WB School AI Manager",
-  "short_name": "WB School AI",
-  "description": "Private WBBSE / WBCHSE school management workspace connected to Google Drive.",
+  "name": "The Learners Group",
+  "short_name": "Learners Group",
+  "description": "Private school workspace and student portal connected to Google Drive.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

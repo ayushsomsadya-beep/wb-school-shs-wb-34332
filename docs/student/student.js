@@ -1,4 +1,4 @@
-/* WB School AI — Student & Parent Portal (Loam o03, Q31–Q38, Zero localStorage, Tab-only Session) */
+/* The Learners Group — Student & Parent Portal (Loam o03 + 20 Themes, Persistent Login) */
 (function () {
   'use strict';
 
@@ -12,19 +12,43 @@
   const SUB_COLORS = ['#D4E07D', '#DD7339', '#C4AEF0', '#E0E0D6', '#EEEBE4'];
   const DIARY_TYPES = ['All', 'Homework', 'Classwork', 'Assignment', 'Project', 'General Diary', 'Activity'];
 
-  // Clean up any legacy localStorage keys while preserving theme preference ONLY (wbs_theme)
+  // Clean up any unknown localStorage keys while preserving ONLY allowed persistent keys
+  const KEEP_LS_KEYS = ['wbs_theme', 'wbs_token', 'wbs_school_code', 'wbs_st_token', 'wbs_st_school'];
   try {
     Object.keys(localStorage).forEach((k) => {
-      if (k !== 'wbs_theme') localStorage.removeItem(k);
+      if (!KEEP_LS_KEYS.includes(k)) localStorage.removeItem(k);
     });
   } catch (_) {}
 
+  function readPersist(k) {
+    try {
+      const v = localStorage.getItem(k);
+      if (v) return v;
+    } catch (_) {}
+    try {
+      const leg = sessionStorage.getItem(k);
+      if (leg) {
+        try { localStorage.setItem(k, leg); } catch (_) {}
+        return leg;
+      }
+    } catch (_) {}
+    return '';
+  }
+  function writePersist(k, v) {
+    try { localStorage.setItem(k, v); } catch (_) {}
+    try { sessionStorage.removeItem(k); } catch (_) {}
+  }
+  function removePersist(k) {
+    try { localStorage.removeItem(k); } catch (_) {}
+    try { sessionStorage.removeItem(k); } catch (_) {}
+  }
+
   const urlSchool = normalizeCode(new URLSearchParams(window.location.search).get('school') || '');
-  if (urlSchool) sessionStorage.setItem('wbs_st_school', urlSchool);
+  if (urlSchool) writePersist('wbs_st_school', urlSchool);
 
   const state = {
-    token: sessionStorage.getItem('wbs_st_token') || '',
-    schoolCode: normalizeCode(sessionStorage.getItem('wbs_st_school') || ''),
+    token: readPersist('wbs_st_token'),
+    schoolCode: normalizeCode(readPersist('wbs_st_school')),
     student: null,
     school: null,
     session: '',
@@ -73,7 +97,7 @@
     state.attendance = null;
     state.timetable = [];
     state.notices = [];
-    try { sessionStorage.removeItem('wbs_st_token'); } catch (_) {}
+    removePersist('wbs_st_token');
   }
 
   function esc(v) {
@@ -219,14 +243,16 @@
       renderLogin(authEl);
     }
     if (window.WBThemes) window.WBThemes.syncTriggerButtons();
+    if (window.WBPWA) window.WBPWA.syncInstallButtons();
   }
 
   function renderLogin(el) {
     el.innerHTML = `
       <div class="auth-box stack-md">
         <div class="row-between">
-          <div class="brand-lockup"><img class="brand-mark" src="../icons/logo-mark.png" alt="School Manager logo" /><div class="brand-wordmark">wb school ai</div></div>
+          <div class="brand-lockup"><img class="brand-mark" src="../icons/logo-mark.png" alt="The Learners Group logo" /><div class="brand-wordmark">the learners group</div></div>
           <div class="row-wrap">
+            <button type="button" class="btn--install" data-install-trigger hidden>Add to Home Screen</button>
             <button type="button" class="btn--theme" data-theme-trigger>Theme</button>
             <span class="chip chip--lilac">Student &amp; Parent Portal</span>
           </div>
@@ -235,7 +261,7 @@
         <div class="surface surface-moss stack-md">
           <div>
             <h1 style="font-size:24px;font-weight:600;color:var(--paper);">Student Sign In</h1>
-            <p style="font-size:13px;color:var(--bone-soft);margin-top:4px;">Use the <strong>School Code</strong>, <strong>Student ID</strong> &amp; password given by your Class Teacher. Only your Class Teacher can change or reset your password.</p>
+            <p style="font-size:13px;color:var(--bone-soft);margin-top:4px;">Use your <strong>School Code</strong>, <strong>Student ID</strong> &amp; password. You can change your password anytime after signing in (your Class Teacher &amp; Admin can also view it).</p>
           </div>
           <div id="st-err" class="notice-box" role="alert" hidden></div>
           <form id="st-login-form" class="stack-sm">
@@ -268,9 +294,9 @@
           }),
         });
         state.schoolCode = sc;
-        sessionStorage.setItem('wbs_st_school', sc);
+        writePersist('wbs_st_school', sc);
         state.token = res.access_token;
-        sessionStorage.setItem('wbs_st_token', state.token);
+        writePersist('wbs_st_token', state.token);
         state.student = res.student;
         state.school = res.school;
         state.session = res.current_session || '';
@@ -294,15 +320,17 @@
     ];
     document.getElementById('st-sidebar').innerHTML = `
       <div class="stack-sm">
-        <div class="brand-lockup"><img class="brand-mark brand-mark--sm" src="../icons/logo-mark.png" alt="School Manager logo" /><div class="brand-wordmark">wb school ai</div></div>
+        <div class="brand-lockup"><img class="brand-mark brand-mark--sm" src="../icons/logo-mark.png" alt="The Learners Group logo" /><div class="brand-wordmark">the learners group</div></div>
         <div style="font-size:12px;color:var(--bone-soft);">Student &amp; Parent Portal</div>
       </div>
       <nav class="sidebar-nav" style="margin-top:18px;">
         ${items.map(([id, lbl]) => `<button type="button" class="rail-link ${state.activeView === id ? 'is-active' : ''}" data-sview="${id}"><span>${esc(lbl)}</span></button>`).join('')}
       </nav>
       <div style="margin-top:auto;padding-top:14px;border-top:1px solid var(--hairline);" class="stack-xs">
-        <div style="font-size:11.5px;color:var(--bone-soft);">Need a password reset? Ask your Class Teacher (CT).</div>
-        <button type="button" id="st-logout" class="btn btn--sm btn--outline">Sign Out</button>
+        <div style="font-size:11px;color:var(--bone-soft);">Your Class Teacher &amp; Admin can view your password if you forget it.</div>
+        <button type="button" class="btn--install" data-install-trigger hidden style="width:100%;">Add to Home Screen</button>
+        <button type="button" id="st-chpw-btn" class="btn btn--sm btn--chartreuse" style="width:100%;">Change Password</button>
+        <button type="button" id="st-logout" class="btn btn--sm btn--outline" style="width:100%;">Sign Out</button>
       </div>`;
     document.querySelectorAll('[data-sview]').forEach((b) => {
       b.onclick = async () => {
@@ -326,6 +354,7 @@
         render();
       };
     });
+    document.getElementById('st-chpw-btn').onclick = () => openChangePasswordModal();
     document.getElementById('st-logout').onclick = async () => {
       try { await api('/api/student/auth/logout', { method: 'POST' }); } catch (_) {}
       clearStudentSessionState();
@@ -686,6 +715,77 @@
         } catch (ex) { toast(ex.message, 'err'); }
       };
     });
+  }
+
+  function openChangePasswordModal() {
+    const existing = document.getElementById('st-chpw-backdrop');
+    if (existing) existing.remove();
+    const wrap = document.createElement('div');
+    wrap.id = 'st-chpw-backdrop';
+    wrap.className = 'theme-backdrop';
+    wrap.setAttribute('role', 'dialog');
+    wrap.setAttribute('aria-modal', 'true');
+    wrap.setAttribute('aria-label', 'Change student password');
+    wrap.innerHTML = `
+      <div class="theme-dialog" style="max-width:440px;gap:14px;">
+        <div class="row-between">
+          <div>
+            <h2 style="font-size:19px;font-weight:600;color:var(--soil);">Change Password</h2>
+            <p style="font-size:12.5px;color:var(--soil-soft);">Your new password will automatically appear to your Class Teacher and Admin.</p>
+          </div>
+          <button type="button" class="btn btn--sm btn--outline-dark" id="st-chpw-close">Close</button>
+        </div>
+        <div id="st-chpw-err" class="notice-box" role="alert" hidden></div>
+        <form id="st-chpw-form" class="stack-sm">
+          <div class="field"><label for="st-cp-cur">Current password</label><input id="st-cp-cur" class="input" type="password" required autocomplete="current-password" placeholder="Enter current password" /></div>
+          <div class="field"><label for="st-cp-new">New password (6–64 chars)</label><input id="st-cp-new" class="input" type="password" required minlength="6" maxlength="64" autocomplete="new-password" placeholder="Enter new password" /></div>
+          <div class="field"><label for="st-cp-cfm">Confirm new password</label><input id="st-cp-cfm" class="input" type="password" required minlength="6" maxlength="64" autocomplete="new-password" placeholder="Re-enter new password" /></div>
+          <div class="row-wrap" style="justify-content:flex-end;padding-top:4px;">
+            <button type="button" class="btn btn--sm btn--outline-dark" id="st-chpw-cancel">Cancel</button>
+            <button type="submit" class="btn btn--sm btn--soil" id="st-chpw-save">Save Password</button>
+          </div>
+        </form>
+      </div>`;
+    const close = () => {
+      document.removeEventListener('keydown', onKey);
+      wrap.remove();
+    };
+    const onKey = (ev) => { if (ev.key === 'Escape') close(); };
+    document.addEventListener('keydown', onKey);
+    wrap.addEventListener('click', (ev) => { if (ev.target === wrap) close(); });
+    wrap.querySelector('#st-chpw-close').onclick = close;
+    wrap.querySelector('#st-chpw-cancel').onclick = close;
+    wrap.querySelector('#st-chpw-form').onsubmit = async (ev) => {
+      ev.preventDefault();
+      const err = wrap.querySelector('#st-chpw-err');
+      err.hidden = true;
+      const cur = wrap.querySelector('#st-cp-cur').value;
+      const nw = wrap.querySelector('#st-cp-new').value.trim();
+      const cfm = wrap.querySelector('#st-cp-cfm').value.trim();
+      if (nw !== cfm) { err.textContent = 'New password and confirmation do not match.'; err.hidden = false; return; }
+      if (nw.length < 6 || nw.length > 64) { err.textContent = 'New password must be 6–64 characters.'; err.hidden = false; return; }
+      if (nw === cur) { err.textContent = 'New password must be different from current password.'; err.hidden = false; return; }
+      const saveBtn = wrap.querySelector('#st-chpw-save');
+      saveBtn.disabled = true;
+      try {
+        const res = await api('/api/student/auth/change-password', {
+          method: 'POST',
+          body: JSON.stringify({ current_password: cur, new_password: nw }),
+        });
+        if (res && res.access_token) {
+          state.token = res.access_token;
+          writePersist('wbs_st_token', state.token);
+        }
+        toast('Password updated. Other active sessions signed out.', 'ok');
+        close();
+      } catch (ex) {
+        err.textContent = ex.message || 'Could not update password.';
+        err.hidden = false;
+      } finally {
+        saveBtn.disabled = false;
+      }
+    };
+    document.body.appendChild(wrap);
   }
 
   async function boot() {
