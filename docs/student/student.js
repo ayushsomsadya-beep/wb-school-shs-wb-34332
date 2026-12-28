@@ -292,7 +292,7 @@
         <div class="surface surface-moss stack-md">
           <div>
             <h1 style="font-size:24px;font-weight:600;color:var(--paper);">Student Sign In</h1>
-            <p style="font-size:13px;color:var(--bone-soft);margin-top:4px;">Use your <strong>School Code</strong>, <strong>Student ID</strong> &amp; password. You can change your password anytime after signing in (your Class Teacher &amp; Admin can also view it).</p>
+            <p style="font-size:13px;color:var(--bone-soft);margin-top:4px;">Use your <strong>School Code</strong>, <strong>Student ID</strong> &amp; password.</p>
           </div>
           <div id="st-err" class="notice-box" role="alert" hidden></div>
           <form id="st-login-form" class="stack-sm">
@@ -357,7 +357,6 @@
         ${items.map(([id, lbl]) => `<button type="button" class="rail-link ${state.activeView === id ? 'is-active' : ''}" data-sview="${id}"><span>${esc(lbl)}</span></button>`).join('')}
       </nav>
       <div style="margin-top:auto;padding-top:14px;border-top:1px solid var(--hairline);" class="stack-xs">
-        <div style="font-size:11px;color:var(--bone-soft);">Your Class Teacher &amp; Admin can view your password if you forget it.</div>
         <button type="button" class="btn--install" data-install-trigger hidden style="width:100%;">Add to Home Screen</button>
         <button type="button" id="st-chpw-btn" class="btn btn--sm btn--chartreuse" style="width:100%;">Change Password</button>
         <button type="button" id="st-logout" class="btn btn--sm btn--outline" style="width:100%;">Sign Out</button>
@@ -903,12 +902,9 @@
     wrap.setAttribute('aria-label', 'Change student password');
     wrap.innerHTML = `
       <div class="theme-dialog" style="max-width:440px;gap:14px;">
-        <div class="row-between">
-          <div>
-            <h2 style="font-size:19px;font-weight:600;color:var(--soil);">Change Password</h2>
-            <p style="font-size:12.5px;color:var(--soil-soft);">Your new password will automatically appear to your Class Teacher and Admin.</p>
-          </div>
-          <button type="button" class="btn btn--sm btn--outline-dark" id="st-chpw-close">Close</button>
+        <div class="row-between" style="align-items:flex-start;gap:12px;">
+          <h2 style="font-size:19px;font-weight:600;color:var(--soil);margin:0;">Change Password</h2>
+          <button type="button" class="btn btn--sm btn--outline-dark" id="st-chpw-close" style="flex-shrink:0;">Close</button>
         </div>
         <div id="st-chpw-err" class="notice-box" role="alert" hidden></div>
         <form id="st-chpw-form" class="stack-sm">

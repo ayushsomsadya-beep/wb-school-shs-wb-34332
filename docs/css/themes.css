@@ -504,6 +504,36 @@ html[data-theme-mode="dark"] .landing-role-btn:focus-visible { outline-color: va
   flex-direction: column;
   gap: 18px;
 }
+.theme-dialog .field label {
+  color: var(--soil-soft);
+}
+.theme-dialog .input,
+.theme-dialog .select,
+.theme-dialog .textarea {
+  background: var(--paper);
+  color: var(--soil);
+  border-color: var(--soil-stroke);
+}
+.theme-dialog .select option {
+  background: var(--paper);
+  color: var(--soil);
+}
+.theme-dialog .input::placeholder,
+.theme-dialog .textarea::placeholder {
+  color: var(--soil-faint);
+  opacity: 1;
+}
+.theme-dialog .input:focus,
+.theme-dialog .select:focus,
+.theme-dialog .textarea:focus {
+  border-color: var(--soil);
+}
+.theme-dialog .input:focus-visible,
+.theme-dialog .select:focus-visible,
+.theme-dialog .textarea:focus-visible {
+  outline: 2px solid var(--soil);
+  outline-offset: 2px;
+}
 .theme-cat-title {
   font-size: 12px;
   font-weight: 600;
