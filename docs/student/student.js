@@ -100,6 +100,7 @@
     state.lectureStatus = 'all';
     state.lectureQuery = '';
     state.activeLecture = null;
+    if (window.WBYTPlayer) window.WBYTPlayer.destroy();
     state.teachers = [];
     state.activeTeacherId = null;
     state.chatMessages = [];
@@ -430,6 +431,7 @@
 
   function renderMain() {
     revokeBlobUrls();
+    if (window.WBYTPlayer) window.WBYTPlayer.destroy();
     const main = document.getElementById('st-main');
     if (state.activeView === 'diary') renderDiary(main);
     else if (state.activeView === 'lectures') renderLectures(main);
@@ -737,9 +739,7 @@
                 <button type="button" class="btn btn--sm btn--outline" id="slp-close">Close</button>
               </div>
             </div>
-            <div class="lecture-player-wrap">
-              <iframe src="${esc(active.embed_url)}" title="${esc(active.title)}" referrerpolicy="strict-origin-when-cross-origin" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen></iframe>
-            </div>
+            <div id="st-wbyt-mount"></div>
             ${active.description ? `<p style="font-size:13.5px;line-height:1.55;color:var(--bone-soft);margin:0;white-space:pre-line;">${esc(active.description)}</p>` : ''}
             <div style="font-size:12px;color:var(--bone-soft);border-top:1px solid var(--hairline);padding-top:8px;">Posted by <strong>${esc(active.author_name)}</strong> (${esc(active.author_post)}) · ${esc(active.class_label)} · <span class="mono">${esc(String(active.created_at_ist || '').slice(0, 16))}</span></div>
           </div>` : ''}
@@ -783,9 +783,9 @@
     };
     bindWatch();
     const closeBtn = document.getElementById('slp-close');
-    if (closeBtn) closeBtn.onclick = () => { state.activeLecture = null; renderLectures(main); };
-    const doubtBtn = document.getElementById('slp-doubt');
-    if (doubtBtn) doubtBtn.onclick = async () => {
+    if (closeBtn) closeBtn.onclick = () => { if (window.WBYTPlayer) window.WBYTPlayer.destroy(); state.activeLecture = null; renderLectures(main); };
+    const goDoubt = async () => {
+      if (window.WBYTPlayer) window.WBYTPlayer.destroy();
       state.activeLecture = null;
       state.activeView = 'chat';
       try { state.teachers = (await api('/api/student/teachers')).teachers || []; } catch (_) {}
@@ -793,6 +793,12 @@
       if (state.activeTeacherId) await loadChat(state.activeTeacherId);
       render();
     };
+    const doubtBtn = document.getElementById('slp-doubt');
+    if (doubtBtn) doubtBtn.onclick = goDoubt;
+    const mountEl = document.getElementById('st-wbyt-mount');
+    if (active && mountEl && window.WBYTPlayer) {
+      window.WBYTPlayer.mount(mountEl, { videoId: active.youtube_id, title: active.title, onDoubt: goDoubt });
+    }
     document.getElementById('sl-refresh').onclick = async () => {
       try { state.lectures = (await api('/api/student/lectures')).lectures || []; } catch (ex) { toast(ex.message, 'err'); }
       renderLectures(main);

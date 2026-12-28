@@ -164,6 +164,7 @@
     state.lectureFilterStatus = 'all';
     state.lectureQuery = '';
     state.activeLecturePreview = null;
+    if (window.WBYTPlayer) window.WBYTPlayer.destroy();
     state.mdmPhotos = [];
     state.chatThreads = [];
     state.activeChatPair = null;
@@ -1285,6 +1286,7 @@
 
   function renderMain() {
     revokeStaffBlobUrls();
+    if (window.WBYTPlayer) window.WBYTPlayer.destroy();
     const main = document.getElementById('app-main');
     if (isInspector()) {
       if (state.activeView === 'diary') renderDiaryStaff(main);
@@ -2258,9 +2260,7 @@
               </div>
               <button type="button" class="btn btn--sm btn--outline" id="lec-preview-close">Close</button>
             </div>
-            <div class="lecture-player-wrap">
-              <iframe src="${esc(active.embed_url)}" title="${esc(active.title)}" referrerpolicy="strict-origin-when-cross-origin" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen></iframe>
-            </div>
+            <div id="staff-wbyt-mount"></div>
             ${active.description ? `<p style="font-size:13.5px;line-height:1.55;color:var(--bone-soft);margin:0;white-space:pre-line;">${esc(active.description)}</p>` : ''}
             <div style="font-size:12px;color:var(--bone-soft);border-top:1px solid var(--hairline);padding-top:8px;">Posted by <strong>${esc(active.author_name)}</strong> (${esc(active.author_post)}) · <span class="mono">${esc(String(active.created_at_ist || '').slice(0, 16))}</span></div>
           </div>` : ''}
@@ -2376,6 +2376,7 @@
               await api(`/api/lectures/${lec.id}`, { method: 'DELETE' });
               if (state.activeLecturePreview && Number(state.activeLecturePreview.id) === Number(lec.id)) {
                 state.activeLecturePreview = null;
+    if (window.WBYTPlayer) window.WBYTPlayer.destroy();
               }
               await loadWorkspaceData();
               toast('Lecture removed.', 'ok');
@@ -2388,7 +2389,11 @@
     bindCardActions();
 
     const closeBtn = document.getElementById('lec-preview-close');
-    if (closeBtn) closeBtn.onclick = () => { state.activeLecturePreview = null; renderLecturesStaff(main); };
+    if (closeBtn) closeBtn.onclick = () => { if (window.WBYTPlayer) window.WBYTPlayer.destroy(); state.activeLecturePreview = null; renderLecturesStaff(main); };
+    const mountEl = document.getElementById('staff-wbyt-mount');
+    if (active && mountEl && window.WBYTPlayer) {
+      window.WBYTPlayer.mount(mountEl, { videoId: active.youtube_id, title: active.title });
+    }
     document.getElementById('lec-refresh').onclick = async () => {
       try { state.lectures = (await api('/api/lectures')).lectures || []; } catch (ex) { toast(ex.message, 'err'); }
       renderLecturesStaff(main);

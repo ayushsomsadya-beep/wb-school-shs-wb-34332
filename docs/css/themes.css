@@ -459,6 +459,127 @@ html[data-theme-mode="dark"] .landing-role-btn:focus-visible { outline-color: va
   height: 100%;
   border: 0;
 }
+/* Custom PW-style YouTube control bar (WBYTPlayer) */
+.wbyt-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+}
+.wbyt-shell.is-fullscreen {
+  background: #000000;
+  padding: 12px;
+  justify-content: center;
+  height: 100vh;
+}
+.wbyt-shell.is-fullscreen .lecture-player-wrap {
+  flex: 1;
+  aspect-ratio: auto;
+  max-height: calc(100vh - 76px);
+}
+.wbyt-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--r-inner);
+  background: var(--paper);
+  color: var(--soil);
+  border: 1px solid var(--soil-stroke);
+}
+.wbyt-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 9999px;
+  border: 1px solid var(--soil-stroke);
+  background: var(--chartreuse);
+  color: var(--soil);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.wbyt-btn:hover { opacity: 0.9; }
+.wbyt-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.wbyt-time {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--soil);
+  min-width: 38px;
+  text-align: center;
+  white-space: nowrap;
+}
+.wbyt-seek {
+  flex: 1;
+  min-width: 100px;
+  accent-color: var(--moss);
+  cursor: pointer;
+}
+.wbyt-vol {
+  width: 72px;
+  accent-color: var(--moss);
+  cursor: pointer;
+}
+.wbyt-speed {
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--soil-stroke);
+  background: var(--paper);
+  color: var(--soil);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.wbyt-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  background: var(--soil);
+  color: var(--paper);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  text-align: center;
+}
+.wbyt-overlay[hidden] { display: none; }
+.wbyt-overlay-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  max-width: 360px;
+}
+.wbyt-overlay-title {
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--paper);
+}
+.wbyt-overlay-msg {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--bone-soft);
+}
+.wbyt-overlay-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: center;
+}
+.wbyt-overlay-actions .btn--sm {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+@media (max-width: 560px) {
+  .wbyt-vol { display: none; }
+  .wbyt-seek { min-width: 72px; }
+}
 .lecture-thumb-fallback {
   position: absolute;
   inset: 0;
