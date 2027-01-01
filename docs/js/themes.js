@@ -1,5 +1,5 @@
 /* ==========================================================================
-   The Learners Group — Shared Theme Engine (Loam o03 Default + 20 Presets)
+   The Learners Group — Shared Theme Engine (Violet & Lime Default + 20 Presets)
    Saved ONLY as theme ID in localStorage (zero tokens / zero school data / zero tracking).
    ========================================================================== */
 (function () {
@@ -7,7 +7,7 @@
 
   const STORAGE_KEY = 'wbs_theme';
   const THEMES = [
-    { id: 'loam',              name: 'Loam o03',              cat: 'Default',                        mode: 'dark',  meta: 'Original palette',        swatches: ['#1E2A27', '#2C382F', '#EEEBE4', '#D4E07D'], bar: '#1E2A27' },
+    { id: 'loam',              name: 'Loam o03',              cat: 'Dark Mode & High-Tech',          mode: 'dark',  meta: 'Original Loam palette',   swatches: ['#1E2A27', '#2C382F', '#EEEBE4', '#D4E07D'], bar: '#1E2A27' },
 
     { id: 'oxford-navy',       name: 'Oxford Navy & Sky',     cat: 'Classic Academic & Trustworthy', mode: 'light', meta: 'ERP & records',           swatches: ['#1E3A8A', '#0EA5E9', '#F8FAFC', '#FFFFFF'], bar: '#1E3A8A' },
     { id: 'slate-emerald',     name: 'Slate & Emerald',       cat: 'Classic Academic & Trustworthy', mode: 'light', meta: 'Attendance & tracking',   swatches: ['#0F172A', '#10B981', '#F1F5F9', '#FFFFFF'], bar: '#0F172A' },
@@ -19,7 +19,7 @@
     { id: 'mint-sun',          name: 'Mint & Sun',            cat: 'Modern & Energetic',             mode: 'light', meta: 'Energetic student view',  swatches: ['#16A34A', '#FACC15', '#F7FEE7', '#FFFFFF'], bar: '#15803D' },
     { id: 'blurple-tangerine', name: 'Blurple & Tangerine',   cat: 'Modern & Energetic',             mode: 'light', meta: 'K-8 interactive',         swatches: ['#6366F1', '#FB923C', '#F5F3FF', '#FFFFFF'], bar: '#4338CA' },
     { id: 'cyan-magenta',      name: 'Cyan & Magenta Pop',    cat: 'Modern & Energetic',             mode: 'light', meta: 'High school hub',         swatches: ['#06B6D4', '#EC4899', '#ECFEFF', '#FFFFFF'], bar: '#0E7490' },
-    { id: 'violet-lime',       name: 'Violet & Lime',         cat: 'Modern & Energetic',             mode: 'light', meta: 'Skill & coding portal',   swatches: ['#7C3AED', '#84CC16', '#FAF5FF', '#FFFFFF'], bar: '#5B21B6' },
+    { id: 'violet-lime',       name: 'Violet & Lime',         cat: 'Default',                        mode: 'light', meta: 'Default · Skill & coding portal', swatches: ['#7C3AED', '#84CC16', '#FAF5FF', '#FFFFFF'], bar: '#5B21B6' },
 
     { id: 'notion-paper',      name: 'Notion Paper & Charcoal', cat: 'Warm, Calm & Minimalist',      mode: 'light', meta: 'Digital notebook',        swatches: ['#18181B', '#E11D48', '#FBF9F5', '#FFFFFF'], bar: '#18181B' },
     { id: 'terracotta-sage',   name: 'Terracotta & Sage',     cat: 'Warm, Calm & Minimalist',        mode: 'light', meta: 'Calm holistic school',    swatches: ['#C2410C', '#4D7C0F', '#FFFBEB', '#FFFFFF'], bar: '#9A3412' },
@@ -46,13 +46,20 @@
   function getThemeId() {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
-      if (saved && BY_ID[saved]) return saved;
+      if (saved && BY_ID[saved]) {
+        try { sessionStorage.removeItem(STORAGE_KEY); } catch (_) {}
+        return saved;
+      }
     } catch (_) {}
     try {
       const legacy = sessionStorage.getItem(STORAGE_KEY);
       if (legacy && BY_ID[legacy]) {
         try { localStorage.setItem(STORAGE_KEY, legacy); } catch (_) {}
+        try { sessionStorage.removeItem(STORAGE_KEY); } catch (_) {}
         return legacy;
+      }
+      if (legacy !== null) {
+        try { sessionStorage.removeItem(STORAGE_KEY); } catch (_) {}
       }
     } catch (_) {}
     return 'violet-lime';
@@ -91,9 +98,22 @@
     });
   }
 
+  let activePickerClose = null;
+  let activePickerPrevFocus = null;
+
+  function focusableEls(container) {
+    return Array.from(container.querySelectorAll(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    )).filter((el) => el.offsetParent !== null);
+  }
+
   function openThemePicker() {
+    const savedPrevFocus = activePickerClose ? activePickerPrevFocus : document.activeElement;
+    if (activePickerClose) activePickerClose(false);
     const existing = document.getElementById('wb-theme-backdrop');
     if (existing) existing.remove();
+    activePickerPrevFocus = savedPrevFocus;
+
     const activeId = getThemeId();
     const wrap = document.createElement('div');
     wrap.id = 'wb-theme-backdrop';
@@ -135,14 +155,41 @@
         ${sections}
       </div>`;
 
-    const close = () => {
+    const dialog = wrap.querySelector('.theme-dialog');
+    const close = (restoreFocus = true) => {
       document.removeEventListener('keydown', onKey);
       wrap.remove();
+      const prev = activePickerPrevFocus;
+      activePickerClose = null;
+      if (restoreFocus) {
+        activePickerPrevFocus = null;
+        if (prev && document.contains(prev) && typeof prev.focus === 'function') {
+          try { prev.focus(); } catch (_) {}
+        }
+      }
     };
-    const onKey = (ev) => { if (ev.key === 'Escape') close(); };
+    const onKey = (ev) => {
+      if (ev.key === 'Escape') { close(true); return; }
+      if (ev.key === 'Tab' && dialog) {
+        const list = focusableEls(dialog);
+        if (!list.length) { ev.preventDefault(); return; }
+        const first = list[0];
+        const last = list[list.length - 1];
+        if (ev.shiftKey) {
+          if (document.activeElement === first || !dialog.contains(document.activeElement)) {
+            ev.preventDefault();
+            last.focus();
+          }
+        } else if (document.activeElement === last || !dialog.contains(document.activeElement)) {
+          ev.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    activePickerClose = close;
     document.addEventListener('keydown', onKey);
-    wrap.addEventListener('click', (ev) => { if (ev.target === wrap) close(); });
-    wrap.querySelector('#wb-theme-close').onclick = close;
+    wrap.addEventListener('click', (ev) => { if (ev.target === wrap) close(true); });
+    wrap.querySelector('#wb-theme-close').onclick = () => close(true);
     wrap.querySelector('#wb-theme-reset').onclick = () => {
       applyTheme('violet-lime');
       openThemePicker();
@@ -160,6 +207,8 @@
       };
     });
     document.body.appendChild(wrap);
+    const initial = wrap.querySelector('.theme-card.is-active') || wrap.querySelector('#wb-theme-close');
+    if (initial && typeof initial.focus === 'function') initial.focus();
   }
 
   // Global delegation so dynamically rendered topbars / login screens always work

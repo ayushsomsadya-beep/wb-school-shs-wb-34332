@@ -8,6 +8,8 @@
   --page-ink: var(--bone);
   --page-ink-soft: var(--bone-soft);
   --page-border: var(--hairline);
+  --on-terracotta: var(--soil);
+  --muted: #9BA59B;
 }
 
 html, body {
@@ -15,7 +17,16 @@ html, body {
   color: var(--page-ink, var(--bone));
 }
 
-/* Light-page surface safety rules so auth screens, headers & outline buttons stay razor sharp */
+/* Light-page surface safety rules so auth screens, headers, focus rings & outline buttons stay razor sharp */
+html[data-theme-mode="light"] :focus-visible { outline-color: var(--soil); }
+html[data-theme-mode="light"] .surface-moss :focus-visible,
+html[data-theme-mode="light"] .sidebar :focus-visible,
+html[data-theme-mode="light"] .hero-slab :focus-visible,
+html[data-theme-mode="light"] .kpi-dark-card :focus-visible,
+html[data-theme-mode="light"] .wake-bar-card :focus-visible,
+html[data-theme-mode="light"] .lecture-player-card :focus-visible,
+html[data-theme-mode="light"] .pdf-viewer-card :focus-visible,
+html[data-theme-mode="light"] .surface-oxblood :focus-visible { outline-color: var(--chartreuse); }
 html[data-theme-mode="light"] .auth-screen .brand-wordmark { color: var(--soil); }
 html[data-theme-mode="light"] .auth-screen > .auth-box > .row-between .btn--outline,
 html[data-theme-mode="light"] .auth-screen > .auth-box > .row-between .btn--theme {
@@ -389,7 +400,7 @@ html[data-theme-mode="dark"] .landing-role-btn:focus-visible { outline-color: va
   line-height: 1.2;
   border: 1px solid var(--soil);
 }
-.lecture-status-pill--live { background: var(--terracotta); color: var(--soil); }
+.lecture-status-pill--live { background: var(--terracotta); color: var(--on-terracotta, var(--soil)); }
 .lecture-status-pill--upcoming { background: var(--lilac); color: var(--soil); }
 .lecture-status-pill--recorded { background: var(--paper); color: var(--soil); }
 .lecture-card-body {
@@ -467,15 +478,20 @@ html[data-theme-mode="dark"] .landing-role-btn:focus-visible { outline-color: va
   width: 100%;
 }
 .wbyt-shell.is-fullscreen {
-  background: #000000;
-  padding: 12px;
-  justify-content: center;
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  width: 100vw;
   height: 100vh;
+  height: 100dvh;
+  background: #000000;
+  padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  justify-content: center;
 }
 .wbyt-shell.is-fullscreen .lecture-player-wrap {
   flex: 1;
   aspect-ratio: auto;
-  max-height: calc(100vh - 76px);
+  max-height: calc(100dvh - 88px);
 }
 .wbyt-bar {
   display: flex;
@@ -655,6 +671,92 @@ html[data-theme-mode="dark"] .landing-role-btn:focus-visible { outline-color: va
   outline: 2px solid var(--soil);
   outline-offset: 2px;
 }
+
+/* 1-Tap Attendance Checklist Grid (Q57) */
+.att-grid-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 460px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.att-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: var(--r-inner);
+  background: var(--paper);
+  color: var(--soil);
+  border: 1px solid var(--soil-stroke);
+}
+.att-row-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+.att-roll {
+  min-width: 34px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--sand);
+  color: var(--soil);
+  border: 1px solid var(--soil-stroke);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.att-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--soil);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.att-pal-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.att-pal-btn {
+  min-width: 40px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--soil-stroke);
+  background: var(--paper);
+  color: var(--soil);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color var(--dur-colour) var(--ease-ui), color var(--dur-colour) var(--ease-ui);
+}
+.att-pal-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.att-pal-btn.is-p { background: var(--chartreuse); color: var(--soil); border-color: var(--soil); }
+.att-pal-btn.is-a { background: var(--oxblood); color: var(--paper); border-color: var(--oxblood); }
+.att-pal-btn.is-l { background: var(--terracotta); color: var(--on-terracotta, var(--soil)); border-color: var(--soil); }
+@media (max-width: 768px) {
+  .btn--theme, .btn--install { min-height: 44px; padding-left: 14px; padding-right: 14px; }
+  .wbyt-btn { width: 44px; height: 44px; }
+  .wbyt-speed { min-height: 44px; padding: 0 10px; }
+  .wbyt-seek { min-height: 44px; }
+  .att-pal-btn { min-height: 44px; min-width: 44px; }
+}
+@media (max-width: 480px) {
+  .att-row { flex-direction: column; align-items: stretch; gap: 8px; }
+  .att-pal-group { width: 100%; }
+  .att-pal-btn { flex: 1; }
+}
 .theme-cat-title {
   font-size: 12px;
   font-weight: 600;
@@ -714,6 +816,7 @@ html[data-theme="oxford-navy"] {
   --bone: #F8FAFC;
   --chartreuse: #7DD3FC;
   --terracotta: #0EA5E9;
+  --on-terracotta: #0F172A;
   --lilac: #DBEAFE;
   --oxblood: #9F1239;
   --hairline: #334155;
@@ -722,9 +825,9 @@ html[data-theme="oxford-navy"] {
   --bone-soft: rgba(248, 250, 252, 0.80);
   --bone-faint: rgba(248, 250, 252, 0.68);
   --bone-stroke: rgba(248, 250, 252, 0.44);
-  --soil-soft: rgba(30, 58, 138, 0.76);
-  --soil-faint: rgba(30, 58, 138, 0.66);
-  --soil-stroke: rgba(30, 58, 138, 0.28);
+  --soil-soft: rgba(30, 58, 138, 0.80);
+  --soil-faint: rgba(30, 58, 138, 0.73);
+  --soil-stroke: rgba(30, 58, 138, 0.57);
 }
 
 /* 2. Slate & Emerald */
@@ -750,7 +853,7 @@ html[data-theme="slate-emerald"] {
   --bone-stroke: rgba(248, 250, 252, 0.44);
   --soil-soft: rgba(15, 23, 42, 0.76);
   --soil-faint: rgba(15, 23, 42, 0.66);
-  --soil-stroke: rgba(15, 23, 42, 0.26);
+  --soil-stroke: rgba(15, 23, 42, 0.48);
 }
 
 /* 3. Royal Cobalt & Amber */
@@ -771,12 +874,12 @@ html[data-theme="royal-cobalt"] {
   --hairline: #3B82F6;
   --sub-footer: #FFFFFF;
   --muted: #4B5563;
-  --bone-soft: rgba(248, 250, 252, 0.84);
-  --bone-faint: rgba(248, 250, 252, 0.72);
-  --bone-stroke: rgba(248, 250, 252, 0.48);
-  --soil-soft: rgba(30, 58, 138, 0.76);
-  --soil-faint: rgba(30, 58, 138, 0.66);
-  --soil-stroke: rgba(30, 58, 138, 0.26);
+  --bone-soft: rgba(248, 250, 252, 0.90);
+  --bone-faint: rgba(248, 250, 252, 0.80);
+  --bone-stroke: rgba(248, 250, 252, 0.58);
+  --soil-soft: rgba(30, 58, 138, 0.80);
+  --soil-faint: rgba(30, 58, 138, 0.72);
+  --soil-stroke: rgba(30, 58, 138, 0.56);
 }
 
 /* 4. Cambridge Teal */
@@ -797,12 +900,12 @@ html[data-theme="cambridge-teal"] {
   --hairline: #14B8A6;
   --sub-footer: #FFFFFF;
   --muted: #115E59;
-  --bone-soft: rgba(240, 253, 250, 0.84);
-  --bone-faint: rgba(240, 253, 250, 0.72);
-  --bone-stroke: rgba(240, 253, 250, 0.48);
-  --soil-soft: rgba(19, 78, 74, 0.78);
-  --soil-faint: rgba(19, 78, 74, 0.66);
-  --soil-stroke: rgba(19, 78, 74, 0.28);
+  --bone-soft: rgba(240, 253, 250, 0.97);
+  --bone-faint: rgba(240, 253, 250, 0.92);
+  --bone-stroke: rgba(240, 253, 250, 0.66);
+  --soil-soft: rgba(19, 78, 74, 0.84);
+  --soil-faint: rgba(19, 78, 74, 0.77);
+  --soil-stroke: rgba(19, 78, 74, 0.61);
 }
 
 /* 5. Ivy League Forest */
@@ -818,6 +921,7 @@ html[data-theme="ivy-forest"] {
   --bone: #FAF9F6;
   --chartreuse: #FBBF24;
   --terracotta: #D97706;
+  --on-terracotta: #1F241E;
   --lilac: #DCFCE7;
   --oxblood: #881337;
   --hairline: #365A45;
@@ -826,9 +930,9 @@ html[data-theme="ivy-forest"] {
   --bone-soft: rgba(250, 249, 246, 0.82);
   --bone-faint: rgba(250, 249, 246, 0.70);
   --bone-stroke: rgba(250, 249, 246, 0.46);
-  --soil-soft: rgba(20, 83, 45, 0.78);
-  --soil-faint: rgba(20, 83, 45, 0.66);
-  --soil-stroke: rgba(20, 83, 45, 0.28);
+  --soil-soft: rgba(20, 83, 45, 0.85);
+  --soil-faint: rgba(20, 83, 45, 0.78);
+  --soil-stroke: rgba(20, 83, 45, 0.61);
 }
 
 /* ==========================================================================
@@ -848,6 +952,7 @@ html[data-theme="indigo-coral"] {
   --bone: #F8FAFC;
   --chartreuse: #FDA4AF;
   --terracotta: #F43F5E;
+  --on-terracotta: #0F172A;
   --lilac: #E0E7FF;
   --oxblood: #9F1239;
   --hairline: #6366F1;
@@ -857,8 +962,8 @@ html[data-theme="indigo-coral"] {
   --bone-faint: rgba(248, 250, 252, 0.72);
   --bone-stroke: rgba(248, 250, 252, 0.48);
   --soil-soft: rgba(49, 46, 129, 0.78);
-  --soil-faint: rgba(49, 46, 129, 0.66);
-  --soil-stroke: rgba(49, 46, 129, 0.26);
+  --soil-faint: rgba(49, 46, 129, 0.71);
+  --soil-stroke: rgba(49, 46, 129, 0.56);
 }
 
 /* 7. Mint & Sun */
@@ -879,12 +984,12 @@ html[data-theme="mint-sun"] {
   --hairline: #22C55E;
   --sub-footer: #FFFFFF;
   --muted: #166534;
-  --bone-soft: rgba(247, 254, 231, 0.86);
-  --bone-faint: rgba(247, 254, 231, 0.74);
-  --bone-stroke: rgba(247, 254, 231, 0.50);
-  --soil-soft: rgba(20, 83, 45, 0.78);
-  --soil-faint: rgba(20, 83, 45, 0.66);
-  --soil-stroke: rgba(20, 83, 45, 0.28);
+  --bone-soft: #F7FEE7;
+  --bone-faint: rgba(247, 254, 231, 0.97);
+  --bone-stroke: rgba(247, 254, 231, 0.68);
+  --soil-soft: rgba(20, 83, 45, 0.84);
+  --soil-faint: rgba(20, 83, 45, 0.77);
+  --soil-stroke: rgba(20, 83, 45, 0.60);
 }
 
 /* 8. Blurple & Tangerine */
@@ -906,11 +1011,11 @@ html[data-theme="blurple-tangerine"] {
   --sub-footer: #FFFFFF;
   --muted: #4F46E5;
   --bone-soft: rgba(245, 243, 255, 0.84);
-  --bone-faint: rgba(245, 243, 255, 0.72);
-  --bone-stroke: rgba(245, 243, 255, 0.48);
+  --bone-faint: rgba(245, 243, 255, 0.74);
+  --bone-stroke: rgba(245, 243, 255, 0.54);
   --soil-soft: rgba(49, 46, 129, 0.78);
-  --soil-faint: rgba(49, 46, 129, 0.66);
-  --soil-stroke: rgba(49, 46, 129, 0.26);
+  --soil-faint: rgba(49, 46, 129, 0.70);
+  --soil-stroke: rgba(49, 46, 129, 0.55);
 }
 
 /* 9. Cyan & Magenta Pop */
@@ -926,17 +1031,18 @@ html[data-theme="cyan-magenta"] {
   --bone: #ECFEFF;
   --chartreuse: #F9A8D4;
   --terracotta: #EC4899;
+  --on-terracotta: #0F172A;
   --lilac: #CFFAFE;
   --oxblood: #9D174D;
   --hairline: #22D3EE;
   --sub-footer: #FFFFFF;
   --muted: #155E75;
-  --bone-soft: rgba(236, 254, 255, 0.85);
-  --bone-faint: rgba(236, 254, 255, 0.74);
-  --bone-stroke: rgba(236, 254, 255, 0.48);
-  --soil-soft: rgba(22, 78, 99, 0.78);
-  --soil-faint: rgba(22, 78, 99, 0.66);
-  --soil-stroke: rgba(22, 78, 99, 0.28);
+  --bone-soft: rgba(236, 254, 255, 0.98);
+  --bone-faint: rgba(236, 254, 255, 0.92);
+  --bone-stroke: rgba(236, 254, 255, 0.66);
+  --soil-soft: rgba(22, 78, 99, 0.84);
+  --soil-faint: rgba(22, 78, 99, 0.77);
+  --soil-stroke: rgba(22, 78, 99, 0.60);
 }
 
 /* 10. Violet & Lime */
@@ -959,10 +1065,10 @@ html[data-theme="violet-lime"] {
   --muted: #6D28D9;
   --bone-soft: rgba(250, 245, 255, 0.84);
   --bone-faint: rgba(250, 245, 255, 0.72);
-  --bone-stroke: rgba(250, 245, 255, 0.48);
+  --bone-stroke: rgba(250, 245, 255, 0.50);
   --soil-soft: rgba(76, 29, 149, 0.78);
-  --soil-faint: rgba(76, 29, 149, 0.66);
-  --soil-stroke: rgba(76, 29, 149, 0.26);
+  --soil-faint: rgba(76, 29, 149, 0.69);
+  --soil-stroke: rgba(76, 29, 149, 0.54);
 }
 
 /* ==========================================================================
@@ -982,6 +1088,7 @@ html[data-theme="notion-paper"] {
   --bone: #FBF9F5;
   --chartreuse: #FECDD3;
   --terracotta: #E11D48;
+  --on-terracotta: #FFFFFF;
   --lilac: #E4E4E7;
   --oxblood: #9F1239;
   --hairline: #52525B;
@@ -992,7 +1099,7 @@ html[data-theme="notion-paper"] {
   --bone-stroke: rgba(251, 249, 245, 0.46);
   --soil-soft: rgba(24, 24, 27, 0.76);
   --soil-faint: rgba(24, 24, 27, 0.66);
-  --soil-stroke: rgba(24, 24, 27, 0.24);
+  --soil-stroke: rgba(24, 24, 27, 0.48);
 }
 
 /* 12. Terracotta & Sage */
@@ -1008,17 +1115,18 @@ html[data-theme="terracotta-sage"] {
   --bone: #FFFBEB;
   --chartreuse: #BEF264;
   --terracotta: #C2410C;
+  --on-terracotta: #FFFFFF;
   --lilac: #FFEDD5;
   --oxblood: #7F1D1D;
   --hairline: #C2410C;
   --sub-footer: #FFFFFF;
   --muted: #4D7C0F;
-  --bone-soft: rgba(255, 251, 235, 0.84);
-  --bone-faint: rgba(255, 251, 235, 0.72);
-  --bone-stroke: rgba(255, 251, 235, 0.48);
-  --soil-soft: rgba(124, 45, 18, 0.78);
-  --soil-faint: rgba(124, 45, 18, 0.66);
-  --soil-stroke: rgba(124, 45, 18, 0.28);
+  --bone-soft: rgba(255, 251, 235, 0.86);
+  --bone-faint: rgba(255, 251, 235, 0.76);
+  --bone-stroke: rgba(255, 251, 235, 0.55);
+  --soil-soft: rgba(124, 45, 18, 0.81);
+  --soil-faint: rgba(124, 45, 18, 0.74);
+  --soil-stroke: rgba(124, 45, 18, 0.58);
 }
 
 /* 13. Soft Lavender & Plum */
@@ -1034,17 +1142,18 @@ html[data-theme="lavender-plum"] {
   --bone: #F5F3FF;
   --chartreuse: #D8B4FE;
   --terracotta: #C084FC;
+  --on-terracotta: #1F241E;
   --lilac: #EDE9FE;
   --oxblood: #86198F;
   --hairline: #8B5CF6;
   --sub-footer: #FFFFFF;
   --muted: #5B21B6;
-  --bone-soft: rgba(245, 243, 255, 0.86);
-  --bone-faint: rgba(245, 243, 255, 0.74);
-  --bone-stroke: rgba(245, 243, 255, 0.50);
+  --bone-soft: rgba(245, 243, 255, 0.88);
+  --bone-faint: rgba(245, 243, 255, 0.80);
+  --bone-stroke: rgba(245, 243, 255, 0.58);
   --soil-soft: rgba(76, 29, 149, 0.78);
-  --soil-faint: rgba(76, 29, 149, 0.66);
-  --soil-stroke: rgba(76, 29, 149, 0.26);
+  --soil-faint: rgba(76, 29, 149, 0.70);
+  --soil-stroke: rgba(76, 29, 149, 0.55);
 }
 
 /* 14. Nordic Ice & Blue */
@@ -1060,17 +1169,18 @@ html[data-theme="nordic-ice"] {
   --bone: #F0F9FF;
   --chartreuse: #7DD3FC;
   --terracotta: #38BDF8;
+  --on-terracotta: #1F241E;
   --lilac: #BAE6FD;
   --oxblood: #9F1239;
   --hairline: #0284C7;
   --sub-footer: #FFFFFF;
   --muted: #0369A1;
   --bone-soft: rgba(240, 249, 255, 0.84);
-  --bone-faint: rgba(240, 249, 255, 0.72);
-  --bone-stroke: rgba(240, 249, 255, 0.48);
-  --soil-soft: rgba(12, 74, 110, 0.78);
-  --soil-faint: rgba(12, 74, 110, 0.66);
-  --soil-stroke: rgba(12, 74, 110, 0.26);
+  --bone-faint: rgba(240, 249, 255, 0.74);
+  --bone-stroke: rgba(240, 249, 255, 0.54);
+  --soil-soft: rgba(12, 74, 110, 0.84);
+  --soil-faint: rgba(12, 74, 110, 0.77);
+  --soil-stroke: rgba(12, 74, 110, 0.60);
 }
 
 /* 15. Sandstone & Espresso */
@@ -1096,7 +1206,7 @@ html[data-theme="sandstone-espresso"] {
   --bone-stroke: rgba(253, 248, 246, 0.48);
   --soil-soft: rgba(69, 26, 3, 0.78);
   --soil-faint: rgba(69, 26, 3, 0.66);
-  --soil-stroke: rgba(69, 26, 3, 0.28);
+  --soil-stroke: rgba(69, 26, 3, 0.51);
 }
 
 /* ==========================================================================
@@ -1120,13 +1230,13 @@ html[data-theme="obsidian-cyan"] {
   --oxblood: #881337;
   --hairline: #293548;
   --sub-footer: #0F172A;
-  --muted: #64748B;
+  --muted: #94A3B8;
   --bone-soft: rgba(226, 232, 240, 0.78);
   --bone-faint: rgba(226, 232, 240, 0.66);
   --bone-stroke: rgba(226, 232, 240, 0.42);
   --soil-soft: rgba(9, 13, 22, 0.78);
   --soil-faint: rgba(9, 13, 22, 0.66);
-  --soil-stroke: rgba(9, 13, 22, 0.34);
+  --soil-stroke: rgba(9, 13, 22, 0.47);
 }
 
 /* 17. Midnight Purple & Gold */
@@ -1152,7 +1262,7 @@ html[data-theme="midnight-gold"] {
   --bone-stroke: rgba(237, 233, 254, 0.42);
   --soil-soft: rgba(15, 10, 31, 0.78);
   --soil-faint: rgba(15, 10, 31, 0.66);
-  --soil-stroke: rgba(15, 10, 31, 0.34);
+  --soil-stroke: rgba(15, 10, 31, 0.46);
 }
 
 /* 18. Graphite & Matrix Green */
@@ -1172,13 +1282,13 @@ html[data-theme="graphite-matrix"] {
   --oxblood: #7F1D1D;
   --hairline: #383838;
   --sub-footer: #181818;
-  --muted: #6B7280;
+  --muted: #9CA3AF;
   --bone-soft: rgba(229, 231, 235, 0.78);
   --bone-faint: rgba(229, 231, 235, 0.66);
   --bone-stroke: rgba(229, 231, 235, 0.42);
   --soil-soft: rgba(18, 18, 18, 0.78);
   --soil-faint: rgba(18, 18, 18, 0.66);
-  --soil-stroke: rgba(18, 18, 18, 0.34);
+  --soil-stroke: rgba(18, 18, 18, 0.48);
 }
 
 /* 19. Deep Space & Sunset */
@@ -1204,7 +1314,7 @@ html[data-theme="deep-space-sunset"] {
   --bone-stroke: rgba(241, 245, 249, 0.42);
   --soil-soft: rgba(11, 15, 25, 0.78);
   --soil-faint: rgba(11, 15, 25, 0.66);
-  --soil-stroke: rgba(11, 15, 25, 0.34);
+  --soil-stroke: rgba(11, 15, 25, 0.47);
 }
 
 /* 20. Carbon & Electric Blue */
@@ -1224,11 +1334,11 @@ html[data-theme="carbon-blue"] {
   --oxblood: #7F1D1D;
   --hairline: #333333;
   --sub-footer: #121212;
-  --muted: #737373;
+  --muted: #A3A3A3;
   --bone-soft: rgba(245, 245, 245, 0.78);
   --bone-faint: rgba(245, 245, 245, 0.66);
   --bone-stroke: rgba(245, 245, 245, 0.42);
   --soil-soft: rgba(10, 10, 10, 0.78);
   --soil-faint: rgba(10, 10, 10, 0.66);
-  --soil-stroke: rgba(10, 10, 10, 0.34);
+  --soil-stroke: rgba(10, 10, 10, 0.46);
 }

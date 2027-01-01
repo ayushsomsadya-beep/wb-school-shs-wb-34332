@@ -61,7 +61,7 @@ img { display: block; max-width: 100%; }
   color: var(--bone);
 }
 .chip--chartreuse { background: var(--chartreuse); color: var(--soil); border-color: transparent; }
-.chip--terracotta { background: var(--terracotta); color: var(--soil); border-color: transparent; }
+.chip--terracotta { background: var(--terracotta); color: var(--on-terracotta, var(--soil)); border-color: transparent; }
 .chip--lilac      { background: var(--lilac); color: var(--soil); border-color: transparent; }
 .chip--oxblood    { background: var(--oxblood); color: var(--bone); border-color: transparent; }
 .chip--soil       { background: var(--soil); color: var(--paper); border-color: transparent; }
@@ -295,7 +295,7 @@ img { display: block; max-width: 100%; }
 .split-cta[data-variant="lilac"]      { --cta-bg: var(--lilac);      --cta-fg: var(--oxblood); }
 .split-cta[data-variant="moss"]       { --cta-bg: var(--moss);       --cta-fg: var(--bone); }
 .split-cta[data-variant="paper"]      { --cta-bg: var(--paper);      --cta-fg: var(--soil); }
-.split-cta[data-variant="terracotta"] { --cta-bg: var(--terracotta); --cta-fg: var(--soil); }
+.split-cta[data-variant="terracotta"] { --cta-bg: var(--terracotta); --cta-fg: var(--on-terracotta, var(--soil)); }
 
 .split-cta__label {
   display: inline-flex;
@@ -351,7 +351,7 @@ img { display: block; max-width: 100%; }
 .surface-moss       { background: var(--moss); color: var(--bone); border: 1px solid var(--hairline); }
 .surface-paper      { background: var(--paper); color: var(--soil); }
 .surface-sand       { background: var(--sand); color: var(--soil); }
-.surface-terracotta { background: var(--terracotta); color: var(--soil); }
+.surface-terracotta { background: var(--terracotta); color: var(--on-terracotta, var(--soil)); }
 .surface-oxblood    { background: var(--oxblood); color: var(--bone); }
 
 /* ---- Forms ---- */
@@ -578,7 +578,7 @@ table.data-table {
   border-collapse: collapse;
   font-size: 13.5px;
 }
-table.data-table th {
+table.data-table thead th {
   text-align: left;
   padding: 12px;
   font-size: 12px;
@@ -588,7 +588,10 @@ table.data-table th {
   border-bottom: 1px solid var(--hairline);
   white-space: nowrap;
 }
-table.data-table td {
+table.data-table td,
+table.data-table tbody th {
+  text-align: left;
+  font-weight: 400;
   padding: 12px;
   border-bottom: 1px solid var(--hairline);
   vertical-align: middle;
@@ -599,8 +602,8 @@ table.data-table tbody tr {
 table.data-table tbody tr:hover {
   background: var(--sub-footer);
 }
-.surface-paper table.data-table th, .surface-paper table.data-table td,
-.surface-sand table.data-table th, .surface-sand table.data-table td {
+.surface-paper table.data-table thead th, .surface-paper table.data-table td, .surface-paper table.data-table tbody th,
+.surface-sand table.data-table thead th, .surface-sand table.data-table td, .surface-sand table.data-table tbody th {
   color: var(--soil);
   border-bottom-color: var(--soil-stroke);
 }
@@ -610,7 +613,8 @@ table.data-table tbody tr:hover {
 .surface-sand table.data-table tbody tr:hover {
   background: rgba(30, 42, 39, 0.06);
 }
-table.data-table tbody tr:last-child td { border-bottom: none; }
+table.data-table tbody tr:last-child td,
+table.data-table tbody tr:last-child th { border-bottom: none; }
 
 /* ---- Readable Key-Value Summary Grid (replaces raw JSON dumps) ---- */
 .kv-grid {
@@ -713,14 +717,14 @@ table.data-table tbody tr:last-child td { border-bottom: none; }
   border: 2px solid var(--soil); border-radius: var(--r-inner);
   padding: 12px 16px; font-size: 13px; font-weight: 500;
 }
-.toast--err { background: var(--terracotta); color: var(--soil); border-color: var(--soil); }
+.toast--err { background: var(--terracotta); color: var(--on-terracotta, var(--soil)); border-color: var(--soil); }
 .toast--ok  { background: var(--chartreuse); color: var(--soil); border-color: var(--soil); }
 
 .notice-box {
   border-radius: var(--r-inner); padding: 12px 16px; font-size: 13px; line-height: 1.45;
   background: var(--oxblood); color: var(--bone);
 }
-.notice-box--warn { background: var(--terracotta); color: var(--soil); }
+.notice-box--warn { background: var(--terracotta); color: var(--on-terracotta, var(--soil)); }
 .notice-box--ok   { background: var(--chartreuse); color: var(--soil); }
 
 /* ---- Mobile Drawer ---- */
@@ -778,6 +782,8 @@ table.data-table tbody tr:last-child td { border-bottom: none; }
 /* ---- Mobile Touch Targets (44px) & Anti-Zoom Inputs (16px) ---- */
 @media (max-width: 768px) {
   .btn, .btn--sm, .seg-btn { min-height: 44px; }
+  .rail-link { min-height: 44px; padding: 10px 16px; }
+  .footer-link { display: inline-flex; align-items: center; min-height: 44px; padding: 0 6px; }
   .split-cta__label { height: 44px; }
   .split-cta__circle { width: 44px; height: 44px; flex: 0 0 44px; }
   .input, .select, .textarea { font-size: 16px; min-height: 44px; }

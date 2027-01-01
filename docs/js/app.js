@@ -412,14 +412,34 @@
     }
   }
 
+  async function fetchWithTimeout(url, options = {}, timeoutMs = 45000) {
+    if (typeof AbortController === 'undefined') return fetch(url, options);
+    const ac = new AbortController();
+    const timer = setTimeout(() => { try { ac.abort(); } catch (_) {} }, timeoutMs);
+    const opts = Object.assign({}, options, { signal: ac.signal });
+    try {
+      return await fetch(url, opts);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function handleAuthExpired(msg) {
+    if (!state.token) return;
+    clearSessionState();
+    toast(msg || 'Session ended. Please sign in again.', 'err');
+    render();
+  }
+
   async function fetchAuthBlobUrl(path) {
     if (window.WBLoader) window.WBLoader.show('Loading file…');
     let resp;
     try {
-      resp = await fetch(`${BRIDGE_URL}${path}`, { headers: { Authorization: `Bearer ${state.token}` }, cache: 'no-store' });
+      resp = await fetchWithTimeout(`${BRIDGE_URL}${path}`, { headers: { Authorization: `Bearer ${state.token}` }, cache: 'no-store' }, 45000);
     } finally {
       if (window.WBLoader) window.WBLoader.hide();
     }
+    if (resp.status === 401) { handleAuthExpired('Session ended. Please sign in again.'); throw new Error('Session expired.'); }
     if (!resp.ok) throw new Error('File unavailable.');
     const u = URL.createObjectURL(await resp.blob());
     _activeBlobUrls.push(u);
@@ -430,10 +450,11 @@
     if (window.WBLoader) window.WBLoader.show('Downloading…');
     let resp;
     try {
-      resp = await fetch(`${BRIDGE_URL}${path}`, { headers: { Authorization: `Bearer ${state.token}` }, cache: 'no-store' });
+      resp = await fetchWithTimeout(`${BRIDGE_URL}${path}`, { headers: { Authorization: `Bearer ${state.token}` }, cache: 'no-store' }, 60000);
     } finally {
       if (window.WBLoader) window.WBLoader.hide();
     }
+    if (resp.status === 401) { handleAuthExpired('Session ended. Please sign in again.'); throw new Error('Session expired.'); }
     if (!resp.ok) throw new Error('File unavailable.');
     const u = URL.createObjectURL(await resp.blob());
     const a = document.createElement('a');
@@ -453,10 +474,19 @@
       headers['Content-Type'] = 'application/json';
     }
     const isQuiet = path.startsWith('/api/bridge/status') || path.startsWith('/api/health');
+    const isHeavy = /\/(bulk-import|sessions\/complete|ai\/chat|tools\/call|setup\/complete)/.test(path);
+    const timeoutMs = options.timeoutMs || (isHeavy ? 90000 : 45000);
     if (!isQuiet && window.WBLoader) window.WBLoader.show('Loading…');
     let resp;
     try {
-      resp = await fetch(`${BRIDGE_URL}${path}`, Object.assign({ cache: 'no-store' }, options, { headers }));
+      resp = await fetchWithTimeout(`${BRIDGE_URL}${path}`, Object.assign({ cache: 'no-store' }, options, { headers }), timeoutMs);
+    } catch (netErr) {
+      if (netErr && netErr.name === 'AbortError') {
+        const te = new Error('Request timed out. The server may still be waking up — please retry.');
+        te.isTimeout = true;
+        throw te;
+      }
+      throw netErr;
     } finally {
       if (!isQuiet && window.WBLoader) window.WBLoader.hide();
     }
@@ -465,9 +495,7 @@
     if (!resp.ok) {
       const msg = (data && (data.detail || data.error)) || `Request failed (${resp.status})`;
       if (resp.status === 401 && path !== '/api/auth/login' && path !== '/api/setup/complete' && state.token) {
-        clearSessionState();
-        toast(msg || 'Session ended. Please sign in again.', 'err');
-        render();
+        handleAuthExpired(msg);
       }
       const err = new Error(msg);
       err.status = resp.status;
@@ -479,10 +507,11 @@
   async function downloadPdf(filename) {
     if (window.WBLoader) window.WBLoader.show('Downloading PDF…');
     try {
-      const resp = await fetch(`${BRIDGE_URL}/api/pdfs/download/${encodeURIComponent(filename)}`, {
+      const resp = await fetchWithTimeout(`${BRIDGE_URL}/api/pdfs/download/${encodeURIComponent(filename)}`, {
         cache: 'no-store',
         headers: state.token ? { Authorization: `Bearer ${state.token}` } : {},
-      });
+      }, 60000);
+      if (resp.status === 401) { handleAuthExpired('Session ended. Please sign in again.'); return; }
       if (!resp.ok) throw new Error(`Download failed (${resp.status})`);
       const blob = await resp.blob();
       const url = URL.createObjectURL(blob);
@@ -670,8 +699,15 @@
           await loadWorkspaceData();
           render();
           return;
-        } catch (_) {
-          clearSessionState();
+        } catch (ex) {
+          // Only wipe persistent login on HTTP 401 (already cleared by api()); preserve token across cold-start / 5xx blips!
+          if (ex && ex.status === 401) {
+            clearSessionState();
+          } else {
+            toast('Server temporarily unreachable — your session is saved. Please refresh in a moment.', 'err');
+            render();
+            return;
+          }
         }
       }
       if (state.schoolCode) {
@@ -766,7 +802,10 @@
   // ==========================================================================
   function stopLandingHelix() {
     if (state._landingHelix) {
-      try { state._landingHelix.stop(); } catch (_) {}
+      try {
+        if (typeof state._landingHelix.destroy === 'function') state._landingHelix.destroy();
+        else state._landingHelix.stop();
+      } catch (_) {}
       state._landingHelix = null;
     }
     if (state._landingThemeHandler) {
@@ -955,22 +994,10 @@
           toast(`Signed in as ${state.user.full_name} (${state.user.post_name})`, 'ok');
           render();
         } catch (ex) {
-          // If network/server hiccup occurred right after DB/Drive write, verify real status before trapping user.
-          if (!ex.status && state.schoolCode) {
-            try {
-              const chk = await api(`/api/setup/status?school_code=${encodeURIComponent(state.schoolCode)}`);
-              if (chk && chk.setup_required === false) {
-                state.setupToken = '';
-                try { sessionStorage.removeItem('wbs_setup_token'); } catch (_) {}
-                state.setupRequired = false;
-                state.authMode = 'login';
-                toast('School setup finished — sign in with your new Admin account.', 'ok');
-                render();
-                return;
-              }
-            } catch (_) {}
-          }
-          err.textContent = ex.message; err.hidden = false;
+          err.textContent = ex && (ex.status === 502 || ex.status === 503 || /failed to fetch/i.test(ex.message || ''))
+            ? 'Server is waking up from sleep (~30–50 s on Render Free). Wait a few seconds and try Sign In again.'
+            : (ex.message || 'Sign in failed.');
+          err.hidden = false;
         }
       });
     };
@@ -1151,22 +1178,10 @@
           toast('School initialized in Google Drive.', 'ok');
           render();
         } catch (ex) {
-          // If network/server hiccup occurred right after DB/Drive write, verify real status before trapping user.
-          if (!ex.status && state.schoolCode) {
-            try {
-              const chk = await api(`/api/setup/status?school_code=${encodeURIComponent(state.schoolCode)}`);
-              if (chk && chk.setup_required === false) {
-                state.setupToken = '';
-                try { sessionStorage.removeItem('wbs_setup_token'); } catch (_) {}
-                state.setupRequired = false;
-                state.authMode = 'login';
-                toast('School setup finished — sign in with your new Admin account.', 'ok');
-                render();
-                return;
-              }
-            } catch (_) {}
-          }
-          err.textContent = ex.message; err.hidden = false;
+          err.textContent = ex && (ex.status === 502 || ex.status === 503 || /failed to fetch/i.test(ex.message || ''))
+            ? 'Server is waking up from sleep (~30–50 s on Render Free). Wait a few seconds and try Sign In again.'
+            : (ex.message || 'Sign in failed.');
+          err.hidden = false;
         }
       });
     };
@@ -1558,6 +1573,265 @@
   // ==========================================================================
   // VIEW 3: POSTS, TEACHERS & ADMIN FULL ACCOUNT CONTROL
   // ==========================================================================
+  function csvCell(val) {
+    let s = val == null ? '' : (Array.isArray(val) ? val.join(', ') : (typeof val === 'object' ? JSON.stringify(val) : String(val)));
+    // Mitigate CSV formula injection in Excel/Sheets (including leading whitespace/newlines!)
+    if (/^[\s\t\r\n]*[=+\-@]/.test(s) || /^[\t\r\n]/.test(s)) s = `'${s}`;
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+
+  function exportCsv(filename, headers, rows) {
+    const lines = [headers.map(csvCell).join(',')];
+    (rows || []).forEach((r) => lines.push(r.map(csvCell).join(',')));
+    const blob = new Blob([`\uFEFF${lines.join('\r\n')}`], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename.endsWith('.csv') ? filename : `${filename}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_) {} }, 5000);
+    toast(`Exported ${a.download}`, 'ok');
+  }
+
+  function printTable(title, headers, rows) {
+    const win = window.open('', '_blank', 'width=1024,height=720');
+    if (!win) { toast('Allow pop-ups to print tables.', 'err'); return; }
+    const ths = headers.map((h) => `<th>${esc(h)}</th>`).join('');
+    const trs = (rows || []).map((r) => `<tr>${r.map((c) => `<td>${esc(c == null ? '' : (Array.isArray(c) ? c.join(', ') : (typeof c === 'object' ? JSON.stringify(c) : c)))}</td>`).join('')}</tr>`).join('');
+    win.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title>
+      <style>body{font-family:system-ui,Segoe UI,Arial,sans-serif;padding:20px;color:#111}
+      h1{font-size:18px;margin:0 0 4px}p{font-size:12px;color:#555;margin:0 0 14px}
+      table{width:100%;border-collapse:collapse;font-size:12px}
+      th,td{border:1px solid #bbb;padding:6px 8px;text-align:left;vertical-align:top}
+      th{background:#eee;font-weight:600}
+      @media print{button{display:none}}</style></head><body>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <div><h1>${esc(title)}</h1><p>${esc((state.school && state.school.name) || 'The Learners Group')} · Session ${esc(state.currentSession)} · ${esc(todayIstIso())}</p></div>
+        <button id="wb-prt-btn" style="padding:6px 14px;cursor:pointer;">Print</button>
+      </div>
+      <table><thead><tr>${ths}</tr></thead><tbody>${trs || `<tr><td colspan="${headers.length}">No rows.</td></tr>`}</tbody></table></body></html>`);
+    win.document.close();
+    try { win.opener = null; } catch (_) {}
+    try {
+      const pbtn = win.document.getElementById('wb-prt-btn');
+      if (pbtn) pbtn.addEventListener('click', () => win.print());
+      setTimeout(() => { try { win.print(); } catch (_) {} }, 250);
+    } catch (_) {}
+  }
+
+  function downloadSampleCsv(kind) {
+    if (kind === 'students') {
+      exportCsv('sample_students_import.csv',
+        ['class_name', 'section', 'roll_no', 'name', 'banglar_shiksha_id', 'guardian_phone'],
+        [
+          ['Class IX', 'A', '1', 'Aarav Sen', 'BS123456', '9876500001'],
+          ['Class IX', 'A', '2', 'Riya Das', '', '9876500002'],
+          ['Class 11', 'Science', '3', 'Sourav Roy', '', '9876500003'],
+        ]);
+    } else {
+      exportCsv('sample_teachers_import.csv',
+        ['name', 'short_code', 'designation', 'subjects', 'username', 'password', 'phone', 'max_periods_per_week'],
+        [
+          ['Ananya Ghosh', 'AG', 'Assistant Teacher', 'Mathematics, Physics', 'ananya_g', 'TeacherPass1!', '9876501111', '28'],
+          ['Ratan Bose', 'RB', 'Assistant Teacher', 'English', 'ratan_b', 'TeacherPass2!', '9876502222', '26'],
+        ]);
+    }
+  }
+
+  function downloadStudentsXlsxTemplate(classId, classLabel) {
+    const slug = classLabel ? String(classLabel).replace(/[^A-Za-z0-9]+/g, '_').replace(/^_|_$/g, '') : 'all_sections';
+    const path = classId
+      ? `/api/students/bulk-template?class_id=${encodeURIComponent(classId)}`
+      : '/api/students/bulk-template';
+    return downloadAuthBlob(path, `students_template_${slug}.xlsx`);
+  }
+
+  function openBulkImportModal(kind, onDone, opts = {}) {
+    const old = document.getElementById('wbs-bulk-backdrop');
+    if (old) old.remove();
+    const isStu = kind === 'students';
+    const targetClassId = opts && opts.classId ? String(opts.classId) : '';
+    const targetClassLabel = opts && opts.classLabel ? String(opts.classLabel) : '';
+    const isCTOnly = isStu && !isHead();
+    const endpoint = isStu ? '/api/students/bulk-import' : '/api/teachers/bulk-import';
+    const heading = isStu
+      ? `Bulk Import Students${targetClassLabel ? ` — ${targetClassLabel}` : ''} (.xlsx / .csv)`
+      : 'Bulk Import Teachers (.xlsx / .csv)';
+    const subCopy = isStu
+      ? (isCTOnly
+        ? `Up to 500 rows (.xlsx or .csv). Class Teacher mode: only rows for ${targetClassLabel || 'your assigned section(s)'} are allowed (other sections are blocked). Every student ALWAYS gets default password learner1234.`
+        : 'Up to 500 rows (.xlsx or .csv). Duplicates skipped; missing Class & Section auto-created; every student ALWAYS gets default password learner1234 (any password column is ignored).')
+      : 'Up to 500 rows (.csv or .xlsx). Duplicates skipped; explicit password (min 8 chars) required for every teacher.';
+
+    const wrap = document.createElement('div');
+    wrap.id = 'wbs-bulk-backdrop';
+    wrap.className = 'theme-backdrop';
+    wrap.setAttribute('role', 'dialog');
+    wrap.setAttribute('aria-modal', 'true');
+    wrap.setAttribute('aria-label', isStu ? 'Bulk import students' : 'Bulk import teachers');
+    wrap.innerHTML = `
+      <div class="theme-dialog" style="max-width:780px;gap:14px;">
+        <div class="row-between" style="align-items:flex-start;gap:12px;">
+          <div>
+            <h2 style="font-size:20px;font-weight:600;color:var(--soil);margin:0;">${esc(heading)}</h2>
+            <p style="font-size:12.5px;color:var(--soil-soft);margin:4px 0 0;">${esc(subCopy)}</p>
+          </div>
+          <button type="button" class="btn btn--sm btn--outline-dark" id="bi-close" style="flex-shrink:0;">Close</button>
+        </div>
+        <div id="bi-wake" class="notice-box" style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+          <span>Waking school server… If idle for 15+ min, the first wake-up takes ~30–50 s.</span>
+          <span class="chip chip--sand" id="bi-wake-chip">Checking…</span>
+        </div>
+        <div class="row-wrap" style="justify-content:space-between;">
+          <input id="bi-file" class="input" type="file" accept=".csv,.xlsx" style="max-width:340px;" />
+          <div class="row-wrap">
+            <button type="button" class="btn btn--sm btn--outline-dark" id="bi-tpl">${isStu ? (targetClassLabel ? `Template .xlsx (${esc(targetClassLabel)})` : 'Excel Template (.xlsx)') : 'Sample CSV Template'}</button>
+            <button type="button" class="btn btn--sm btn--soil" id="bi-prev">Preview Import</button>
+          </div>
+        </div>
+        <div id="bi-err" class="notice-box" role="alert" hidden></div>
+        <div id="bi-preview" class="stack-sm"></div>
+        <div class="row-wrap" style="justify-content:flex-end;border-top:1px solid var(--soil-stroke);padding-top:12px;">
+          <button type="button" class="btn btn--sm btn--outline-dark" id="bi-cancel">Cancel</button>
+          <button type="button" class="btn btn--sm btn--chartreuse" id="bi-commit" disabled>Confirm &amp; Import</button>
+        </div>
+      </div>`;
+    document.body.appendChild(wrap);
+
+    const wakeCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const wakeTimer = wakeCtrl ? setTimeout(() => { try { wakeCtrl.abort(); } catch (_) {} }, 65000) : null;
+    const close = () => {
+      if (wakeTimer) clearTimeout(wakeTimer);
+      if (wakeCtrl) { try { wakeCtrl.abort(); } catch (_) {} }
+      document.removeEventListener('keydown', onKey);
+      wrap.remove();
+    };
+    const onKey = (ev) => { if (ev.key === 'Escape') close(); };
+    document.addEventListener('keydown', onKey);
+    wrap.addEventListener('click', (ev) => { if (ev.target === wrap) close(); });
+    wrap.querySelector('#bi-close').onclick = close;
+    wrap.querySelector('#bi-cancel').onclick = close;
+    wrap.querySelector('#bi-tpl').onclick = async () => {
+      if (!isStu) { downloadSampleCsv(kind); return; }
+      try {
+        await downloadStudentsXlsxTemplate(targetClassId, targetClassLabel);
+        toast('Excel template downloaded.', 'ok');
+      } catch (ex) {
+        errEl.textContent = ex.message || 'Could not download Excel template.';
+        errEl.hidden = false;
+      }
+    };
+
+    const wakeEl = wrap.querySelector('#bi-wake');
+    const wakeChip = wrap.querySelector('#bi-wake-chip');
+    // Pre-warm Render Free server silently as soon as modal opens
+    (async () => {
+      const tStart = Date.now();
+      try {
+        const resp = await fetch(`${BRIDGE_URL}/api/health`, { cache: 'no-store', signal: wakeCtrl ? wakeCtrl.signal : undefined });
+        if (!document.body.contains(wrap)) return;
+        const sec = ((Date.now() - tStart) / 1000).toFixed(1);
+        if (resp.ok) {
+          wakeEl.className = 'notice-box notice-box--ok';
+          wakeEl.firstElementChild.textContent = isStu
+            ? `Server awake (${sec}s) · Ready! 40 students import in ~3–6 s (1-hash batch, password: learner1234).`
+            : `Server awake (${sec}s) · Ready to validate and import teachers.`;
+          wakeChip.className = 'chip chip--chartreuse';
+          wakeChip.textContent = 'Ready';
+        } else {
+          wakeEl.firstElementChild.textContent = 'Server is still waking up (~30–50 s if idle). You can retry Preview in a moment.';
+          wakeChip.textContent = 'Waking';
+        }
+      } catch (_) {
+        if (!document.body.contains(wrap)) return;
+        wakeEl.firstElementChild.textContent = 'Server is waking up from sleep (~30–50 s). Wait a few seconds before clicking Preview Import.';
+        wakeChip.className = 'chip chip--terracotta';
+        wakeChip.textContent = 'Cold start';
+      } finally {
+        if (wakeTimer) clearTimeout(wakeTimer);
+      }
+    })();
+
+    const fileEl = wrap.querySelector('#bi-file');
+    const errEl = wrap.querySelector('#bi-err');
+    const prevEl = wrap.querySelector('#bi-preview');
+    const commitBtn = wrap.querySelector('#bi-commit');
+    const prevBtn = wrap.querySelector('#bi-prev');
+
+    const renderSummary = (res) => {
+      const autoCls = (res.auto_created_classes || []).length
+        ? `<div class="notice-box notice-box--ok">Auto-created Class/Sections: <strong>${esc(res.auto_created_classes.join(', '))}</strong></div>`
+        : '';
+      const pwIgnored = res.password_column_ignored
+        ? `<div class="notice-box">Password column detected and <strong>ignored</strong> — every imported student receives default password <strong>learner1234</strong>.</div>`
+        : '';
+      const timeChip = typeof res.elapsed_ms === 'number'
+        ? `<span class="chip chip--lilac">${(res.elapsed_ms / 1000).toFixed(res.elapsed_ms < 1000 ? 2 : 1)}s</span>`
+        : '';
+      const validHtml = (res.valid || []).length
+        ? `<div class="table-wrap" style="max-height:200px;overflow-y:auto;"><table class="data-table"><thead><tr>${isStu ? '<th>Row</th><th>Class</th><th>Roll</th><th>Name</th><th>Auto ID</th><th>Password</th>' : '<th>Row</th><th>Name</th><th>Code</th><th>Post</th><th>Username</th><th>Subjects</th>'}</tr></thead><tbody>${res.valid.slice(0, 100).map((r) => isStu
+            ? `<tr><td class="mono">${r.row}</td><td>${esc(r.class_label)}</td><td class="tabular">${r.roll_no}</td><td>${esc(r.name)}</td><td class="mono">${esc(r.student_uid)}</td><td class="mono">${esc(r.password_mode)}</td></tr>`
+            : `<tr><td class="mono">${r.row}</td><td>${esc(r.name)}</td><td class="mono">${esc(r.short_code)}</td><td>${esc(r.post_name)}</td><td class="mono">${esc(r.username)}</td><td>${esc(r.subjects)}</td></tr>`).join('')}</tbody></table></div>`
+        : '';
+      const skipHtml = (res.skipped || []).length
+        ? `<div style="font-size:12.5px;font-weight:600;color:var(--soil);">Skipped / Blocked (${res.skipped_count})</div><div class="table-wrap" style="max-height:160px;overflow-y:auto;"><table class="data-table"><thead><tr><th>Row</th><th>Name</th><th>Reason</th></tr></thead><tbody>${res.skipped.slice(0, 100).map((r) => `<tr><td class="mono">${r.row}</td><td>${esc(r.name)}</td><td>${esc(r.reason)}</td></tr>`).join('')}</tbody></table></div>`
+        : '';
+      prevEl.innerHTML = `
+        <div class="row-wrap">
+          <span class="chip chip--sand">Total: ${res.total_rows}</span>
+          <span class="chip chip--chartreuse">${res.dry_run ? 'Ready to Import' : 'Imported'}: ${res.dry_run ? res.valid_count : res.imported_count}</span>
+          <span class="chip ${res.skipped_count ? 'chip--oxblood' : 'chip--lilac'}">Skipped: ${res.skipped_count}</span>
+          ${timeChip}
+        </div>
+        ${pwIgnored}${autoCls}${validHtml}${skipHtml}`;
+    };
+
+    const callImport = async (isDry) => {
+      errEl.hidden = true;
+      const f = fileEl.files && fileEl.files[0];
+      if (!f) { errEl.textContent = 'Select a .xlsx or .csv file first.'; errEl.hidden = false; return; }
+      const fd = new FormData();
+      fd.append('file', f);
+      fd.append('dry_run', isDry ? '1' : '0');
+      if (isStu && targetClassId) fd.append('class_id', targetClassId);
+      const res = await api(endpoint, { method: 'POST', body: fd });
+      renderSummary(res);
+      if (isDry) {
+        commitBtn.disabled = !(res.valid_count > 0);
+        commitBtn.textContent = res.valid_count > 0 ? `Confirm & Import ${res.valid_count} Row(s)` : 'Confirm & Import';
+      } else {
+        commitBtn.disabled = true;
+        const secTxt = typeof res.elapsed_ms === 'number' ? ` in ${(res.elapsed_ms / 1000).toFixed(1)}s` : '';
+        toast(`Imported ${res.imported_count} ${isStu ? 'student(s)' : 'teacher(s)'}${secTxt} (${res.skipped_count} skipped).`, 'ok');
+        if (typeof onDone === 'function') {
+          try { await onDone(); } catch (refreshErr) { toast('Import saved — click Refresh to reload the list.', 'ok'); }
+        }
+      }
+    };
+
+    fileEl.onchange = () => { commitBtn.disabled = true; commitBtn.textContent = 'Confirm & Import'; prevEl.innerHTML = ''; errEl.hidden = true; };
+    prevBtn.onclick = () => withBusy(prevBtn, async () => {
+      try { await callImport(true); }
+      catch (ex) {
+        const msg = ex && (ex.status === 502 || ex.status === 503 || /failed to fetch/i.test(ex.message || ''))
+          ? 'Server is waking up from sleep (~30–50 s on Render Free). Wait a few seconds and click Preview Import again.'
+          : (ex.message || 'Preview failed.');
+        errEl.textContent = msg; errEl.hidden = false;
+      }
+    });
+    commitBtn.onclick = () => withBusy(commitBtn, async () => {
+      try { await callImport(false); }
+      catch (ex) {
+        const msg = ex && (ex.status === 502 || ex.status === 503 || /failed to fetch/i.test(ex.message || ''))
+          ? 'Server is waking up from sleep (~30–50 s on Render Free). Please wait a few seconds and retry.'
+          : (ex.message || 'Import failed.');
+        errEl.textContent = msg; errEl.hidden = false;
+      }
+    });
+  }
+
   function renderTeachers(main) {
     const sup = isSuperAdmin();
     main.innerHTML = `
@@ -1573,7 +1847,14 @@
       </div>
 
       <div class="surface surface-moss stack-sm">
-        <h2 style="font-size:20px;font-weight:600;">Teachers &amp; Subjects Roster</h2>
+        <div class="row-between" style="flex-wrap:wrap;gap:8px;">
+          <h2 style="font-size:20px;font-weight:600;">Teachers &amp; Subjects Roster</h2>
+          <div class="row-wrap">
+            ${isSuperAdmin() ? '<button type="button" id="t-bulk-btn" class="btn btn--sm btn--chartreuse">Bulk Import (Admin)</button>' : ''}
+            <button type="button" id="t-csv-btn" class="btn btn--sm btn--outline">Export CSV</button>
+            <button type="button" id="t-print-btn" class="btn btn--sm btn--outline">Print</button>
+          </div>
+        </div>
         <div class="table-wrap">
           <table class="data-table">
             <thead><tr><th>Teacher</th><th>Subjects Taught</th><th>Post</th><th>Code</th><th>Account</th><th>Photo</th>${sup ? '<th>Profile</th>' : ''}</tr></thead>
@@ -1656,6 +1937,17 @@
           </div>
         </div>
       ` : ''}`;
+
+    const tBulk = document.getElementById('t-bulk-btn');
+    if (tBulk) tBulk.onclick = () => openBulkImportModal('teachers', async () => { await loadWorkspaceData(); renderTeachers(main); });
+    const tCsv = document.getElementById('t-csv-btn');
+    const teacherExportData = () => ({
+      headers: ['Name', 'Short Code', 'Post', 'Subjects', 'Username', 'Phone', 'Max Periods/Week'],
+      rows: state.teachers.map((t) => [t.name, t.short_code, t.designation, (t.subjects || []).join(', '), t.login_username || '', t.phone || '', t.max_periods_per_week || '']),
+    });
+    if (tCsv) tCsv.onclick = () => { const d = teacherExportData(); exportCsv(`teachers_${state.currentSession}.csv`, d.headers, d.rows); };
+    const tPrt = document.getElementById('t-print-btn');
+    if (tPrt) tPrt.onclick = () => { const d = teacherExportData(); printTable('Teachers Roster', d.headers, d.rows); };
 
     const inspF = document.getElementById('add-insp-form');
     if (inspF) inspF.onsubmit = async (e) => {
@@ -1809,6 +2101,7 @@
   // VIEW 4: CLASSES, SECTIONS (1 CT per section), STUDENTS, REMARKS & PROMOTION
   // ==========================================================================
   function renderStudents(main) {
+    const canBulkAny = isHead() || !!(state.user && (state.user.ct_class_ids || []).length > 0);
     const filtered = state.selectedClassFilter
       ? state.students.filter((s) => String(s.class_id) === String(state.selectedClassFilter))
       : state.students;
@@ -1818,16 +2111,21 @@
         <div class="row-between"><h1 style="font-size:22px;font-weight:600;color:var(--paper);">Classes &amp; Sections (1 CT per Section)</h1><span class="chip chip--lilac">${state.classes.length} sections</span></div>
         <div class="table-wrap">
           <table class="data-table">
-            <thead><tr><th>Class-Section</th><th>Room</th><th>Class Teacher (CT)</th><th>Next Class (Promotion)</th><th>Students</th></tr></thead>
+            <thead><tr><th>Class-Section</th><th>Room</th><th>Class Teacher (CT)</th><th>Next Class (Promotion)</th><th>Students</th>${canBulkAny ? '<th>Excel Template / Upload</th>' : ''}</tr></thead>
             <tbody>
-              ${state.classes.length === 0 ? '<tr><td colspan="5" style="color:var(--bone-soft);">No classes yet.</td></tr>' : state.classes.map((c) => `
+              ${state.classes.length === 0 ? `<tr><td colspan="${canBulkAny ? 6 : 5}" style="color:var(--bone-soft);">No classes yet.</td></tr>` : state.classes.map((c) => {
+                const canSecBulk = isHead() || isCTOf(c.id);
+                const lbl = `${c.class_name}-${c.section}`;
+                return `
                 <tr>
-                  <td><strong>${esc(c.class_name)}-${esc(c.section)}</strong></td>
+                  <td><strong>${esc(lbl)}</strong></td>
                   <td class="mono">${esc(c.room_no || '—')}</td>
                   <td>${c.class_teacher_name ? `<span class="chip chip--chartreuse">${esc(c.class_teacher_name)} (${esc(c.class_teacher_code)})</span>` : '<span class="chip chip--oxblood">Unassigned</span>'}</td>
                   <td><span class="chip chip--sand">${esc(c.next_class_label || 'Passed Out')}</span></td>
                   <td class="tabular">${c.student_count}</td>
-                </tr>`).join('')}
+                  ${canBulkAny ? `<td>${canSecBulk ? `<div class="row-wrap" style="flex-wrap:nowrap;gap:6px;"><button type="button" class="btn btn--sm btn--outline" data-sec-tpl="${c.id}" data-sec-lbl="${esc(lbl)}">Template (.xlsx)</button><button type="button" class="btn btn--sm btn--chartreuse" data-sec-bulk="${c.id}" data-sec-lbl="${esc(lbl)}">Bulk Upload</button></div>` : '<span style="font-size:11.5px;opacity:0.5;">Own CT / Head</span>'}</td>` : ''}
+                </tr>`;
+              }).join('')}
             </tbody>
           </table>
         </div>
@@ -1846,6 +2144,9 @@
         <div class="row-between" style="flex-wrap:wrap;gap:8px;">
           <h2 style="font-size:20px;font-weight:600;color:var(--soil);">Students Directory, Remarks &amp; Promotion</h2>
           <div class="row-wrap">
+            ${canBulkAny ? '<button type="button" id="stu-bulk-btn" class="btn btn--sm btn--chartreuse">Bulk Import CSV / Excel</button>' : ''}
+            <button type="button" id="stu-csv-btn" class="btn btn--sm btn--outline-dark">Export CSV</button>
+            <button type="button" id="stu-print-btn" class="btn btn--sm btn--outline-dark">Print</button>
             ${isHead() ? `<button type="button" id="stu-arch-toggle" class="btn btn--sm btn--outline-dark">${state.showArchivedStudents ? 'Hide Archived / TC' : 'Show Archived / TC'}</button>` : ''}
             <select id="stu-cls-filter" class="select" aria-label="Filter students by class" style="max-width:220px;height:36px;">
               <option value="">All Classes &amp; Sections</option>
@@ -1917,6 +2218,47 @@
               <button type="submit" class="btn btn--soil">Save Remark</button>
             </form>` : '<p style="font-size:12px;color:var(--soil-soft);">Read-only (only this section’s CT or Admin/HM/TIC on emergency override can add remarks).</p>'}
         </div>` : ''}`;
+
+    const stuBulk = document.getElementById('stu-bulk-btn');
+    if (stuBulk) stuBulk.onclick = () => {
+      const ctIds = (state.user && state.user.ct_class_ids) || [];
+      const defaultCid = !isHead() && ctIds.length === 1 ? ctIds[0] : '';
+      const defaultCls = defaultCid ? state.classes.find((c) => Number(c.id) === Number(defaultCid)) : null;
+      openBulkImportModal('students', async () => { await loadWorkspaceData(); renderStudents(main); },
+        defaultCls ? { classId: defaultCls.id, classLabel: `${defaultCls.class_name}-${defaultCls.section}` } : {});
+    };
+    main.querySelectorAll('[data-sec-tpl]').forEach((b) => {
+      b.onclick = () => withBusy(b, async () => {
+        try {
+          await downloadStudentsXlsxTemplate(b.dataset.secTpl, b.dataset.secLbl);
+          toast(`Downloaded ${b.dataset.secLbl} Excel template.`, 'ok');
+        } catch (ex) { toast(ex.message || 'Could not download template.', 'err'); }
+      });
+    });
+    main.querySelectorAll('[data-sec-bulk]').forEach((b) => {
+      b.onclick = () => openBulkImportModal('students', async () => { await loadWorkspaceData(); renderStudents(main); }, {
+        classId: b.dataset.secBulk,
+        classLabel: b.dataset.secLbl,
+      });
+    });
+    const stuExportData = () => {
+      // Q4=A: export ONLY columns visible to the logged-in user (backend already masks private creds for non-CT/non-Head!)
+      const hasAnyPrivate = isHead() || filtered.some((s) => isCTOf(s.class_id));
+      const headers = ['Roll', 'Name', 'Class-Section', 'Banglar Shiksha ID', 'Promotion', 'Status'];
+      if (hasAnyPrivate) headers.push('Student ID', 'Password', 'Guardian Phone');
+      const rows = filtered.map((s) => {
+        const isActive = s.is_active !== 0 && s.is_active !== false;
+        const canSee = isHead() || isCTOf(s.class_id);
+        const r = [s.roll_no, s.name, `${s.class_name}-${s.section}`, s.banglar_shiksha_id || '', s.promotion_decision || 'Pending', isActive ? 'Active' : 'Archived'];
+        if (hasAnyPrivate) r.push(canSee ? (s.student_uid || '') : '', canSee ? (s.student_password || '') : '', canSee ? (s.guardian_phone || '') : '');
+        return r;
+      });
+      return { headers, rows };
+    };
+    const stuCsv = document.getElementById('stu-csv-btn');
+    if (stuCsv) stuCsv.onclick = () => { const d = stuExportData(); exportCsv(`students_${state.currentSession}.csv`, d.headers, d.rows); };
+    const stuPrt = document.getElementById('stu-print-btn');
+    if (stuPrt) stuPrt.onclick = () => { const d = stuExportData(); printTable('Students Directory', d.headers, d.rows); };
 
     document.getElementById('stu-cls-filter').onchange = (e) => { state.selectedClassFilter = e.target.value; renderStudents(main); };
     const archTog = document.getElementById('stu-arch-toggle');
@@ -2217,7 +2559,7 @@
         return `
           <article class="lecture-card">
             <button type="button" class="lecture-thumb-btn" data-lec-watch="${l.id}" aria-label="Preview ${esc(l.title)}">
-              <img class="lecture-thumb" src="${esc(l.thumbnail_url)}" alt="${esc(l.title)}" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';" />
+              <img class="lecture-thumb" src="${esc(l.thumbnail_url)}" alt="${esc(l.title)}" loading="lazy" data-lec-thumb />
               <div class="lecture-thumb-fallback" style="display:none;">Video Lecture</div>
               <span class="lecture-status-pill lecture-status-pill--${esc(st)}">${esc(lectureStatusLabel(st))}</span>
               <span class="lecture-play-badge">${LECTURE_PLAY_SVG}</span>
@@ -2313,6 +2655,12 @@
       </div>`;
 
     const bindCardActions = () => {
+      main.querySelectorAll('[data-lec-thumb]').forEach((img) => {
+        img.addEventListener('error', () => {
+          img.style.display = 'none';
+          if (img.nextElementSibling) img.nextElementSibling.style.display = 'flex';
+        });
+      });
       main.querySelectorAll('[data-lec-watch]').forEach((el) => {
         el.onclick = () => {
           const lec = state.lectures.find((x) => Number(x.id) === Number(el.dataset.lecWatch));
@@ -2637,7 +2985,19 @@
     const dlWrap = document.getElementById('ops-dl-wrap');
     const showOut = (d) => {
       out.style.display = 'block';
-      out.innerHTML = renderReadableResult(d);
+      const arr = d && (d.merit_list || d.students || d.chronic_absentees || d.rows || (Array.isArray(d.records) ? d.records : null));
+      let exportBar = '';
+      if (Array.isArray(arr) && arr.length > 0 && typeof arr[0] === 'object') {
+        exportBar = '<div class="row-wrap" style="justify-content:flex-end;margin-bottom:10px;"><button type="button" class="btn btn--sm btn--outline-dark" id="ops-out-csv">Export CSV</button><button type="button" class="btn btn--sm btn--outline-dark" id="ops-out-print">Print</button></div>';
+      }
+      out.innerHTML = exportBar + renderReadableResult(d);
+      if (exportBar) {
+        const keys = Object.keys(arr[0]);
+        const exRows = arr.map((item) => keys.map((k) => item[k]));
+        const lbl = (d.exam_name ? `merit_${d.exam_name}` : (d.period ? `attendance_${d.class || 'report'}` : 'report')).replace(/[^A-Za-z0-9_\-]+/g, '_');
+        document.getElementById('ops-out-csv').onclick = () => exportCsv(`${lbl}.csv`, keys, exRows);
+        document.getElementById('ops-out-print').onclick = () => printTable((d.exam_name ? `Merit List — ${d.exam_name}` : (d.class ? `Report — ${d.class}` : 'School Report')), keys, exRows);
+      }
       if (d && (d.status === 'error' || d.status === 'infeasible')) {
         toast(d.error || 'Operation failed.', 'err');
       }
@@ -2756,12 +3116,24 @@
       const monthAgoIso = todayIstIso(-30);
       body.innerHTML = `
         <div class="stack-md">
-          <form id="att-f" class="grid-4">
-            <div class="field"><label>Section</label><select id="at-cid" class="select">${state.classes.map((c) => `<option value="${c.id}">${esc(c.class_name)}-${esc(c.section)}</option>`).join('')}</select></div>
-            <div class="field"><label>Date</label><input id="at-d" class="input" type="date" value="${todayIso}" /></div>
+          <div class="stack-sm">
+            <div class="row-wrap" style="align-items:flex-end;">
+              <div class="field" style="min-width:190px;"><label>Section</label><select id="at-cid" class="select">${state.classes.map((c) => `<option value="${c.id}">${esc(c.class_name)}-${esc(c.section)}</option>`).join('')}</select></div>
+              <div class="field" style="min-width:165px;"><label>Date</label><input id="at-d" class="input" type="date" value="${todayIso}" /></div>
+              <button type="button" id="at-load-grid" class="btn btn--sm btn--chartreuse" style="height:40px;">Load Checklist</button>
+              <button type="button" id="at-all-p" class="btn btn--sm btn--outline" style="height:40px;">Mark All Present</button>
+            </div>
+            <div id="at-grid-meta" class="row-wrap"></div>
+            <div id="at-grid-wrap" class="att-grid-list"></div>
+            <div class="row-wrap" style="justify-content:space-between;align-items:center;">
+              <div id="at-save-slot">${splitCta('Save Attendance', 'chartreuse', 'type="button" id="at-grid-save"')}</div>
+              <span style="font-size:12px;color:var(--bone-soft);">Or use quick roll numbers below</span>
+            </div>
+          </div>
+          <form id="att-f" class="grid-4" style="border-top:1px solid var(--hairline);padding-top:14px;">
             <div class="field"><label>Absent rolls</label><input id="at-r" class="input" placeholder="2, 5" /></div>
             <div class="field"><label>Late rolls (optional)</label><input id="at-lr" class="input" placeholder="7" /></div>
-            <div>${splitCta('Save Attendance', 'chartreuse', 'type="submit"')}</div>
+            <div class="field" style="justify-content:flex-end;">${splitCta('Save by Roll Numbers', 'paper', 'type="submit"')}</div>
           </form>
           <form id="att-rep-f" class="grid-4" style="border-top:1px solid var(--hairline);padding-top:14px;">
             <div class="field"><label>Report Section (CT / Head)</label><select id="ar-cls" class="select">${state.classes.map((c) => `<option value="${esc(c.class_name)}|${esc(c.section)}">${esc(c.class_name)}-${esc(c.section)}</option>`).join('')}</select></div>
@@ -2770,6 +3142,124 @@
             <div class="field" style="justify-content:flex-end;">${splitCta('Attendance Report (<75%)', 'paper', 'type="submit"')}</div>
           </form>
         </div>`;
+
+      let attSheet = [];
+      let attCanEdit = false;
+      let attMarked = 0;
+      let attReqSeq = 0;
+      let attLoadedCid = null;
+      let attLoadedDate = '';
+      const syncRollInputs = () => {
+        const ab = attSheet.filter((s) => s.status === 'A').map((s) => s.roll_no);
+        const lt = attSheet.filter((s) => s.status === 'L').map((s) => s.roll_no);
+        document.getElementById('at-r').value = ab.join(', ');
+        document.getElementById('at-lr').value = lt.join(', ');
+      };
+      const renderSheet = () => {
+        const meta = document.getElementById('at-grid-meta');
+        const wrap = document.getElementById('at-grid-wrap');
+        const saveBtn = document.getElementById('at-grid-save');
+        const allPBtn = document.getElementById('at-all-p');
+        const rollSubmit = document.querySelector('#att-f button[type="submit"]');
+        const pCnt = attSheet.filter((s) => s.status === 'P').length;
+        const aCnt = attSheet.filter((s) => s.status === 'A').length;
+        const lCnt = attSheet.filter((s) => s.status === 'L').length;
+        const isCurrentLoaded = attLoadedCid !== null && attLoadedCid === +document.getElementById('at-cid').value && attLoadedDate === document.getElementById('at-d').value;
+        meta.innerHTML = `
+          <span class="chip chip--chartreuse">Present: ${pCnt}</span>
+          <span class="chip chip--oxblood">Absent: ${aCnt}</span>
+          <span class="chip chip--terracotta">Late: ${lCnt}</span>
+          ${attMarked > 0 ? `<span class="chip chip--lilac">Already marked (${attMarked}) — editing</span>` : '<span class="chip chip--sand">Not saved yet (defaults to P)</span>'}
+          ${!attCanEdit ? '<span class="chip chip--oxblood">Read-only (CT / Head only)</span>' : ''}`;
+        if (saveBtn) saveBtn.disabled = !attCanEdit || !attSheet.length || !isCurrentLoaded;
+        if (allPBtn) allPBtn.disabled = !attCanEdit || !attSheet.length || !isCurrentLoaded;
+        if (rollSubmit) rollSubmit.disabled = !attCanEdit || !isCurrentLoaded;
+        if (!attSheet.length) {
+          wrap.innerHTML = '<p style="font-size:13px;color:var(--bone-soft);">No active students in this section.</p>';
+          return;
+        }
+        wrap.innerHTML = attSheet.map((s) => `
+          <div class="att-row">
+            <div class="att-row-info">
+              <span class="att-roll mono">${s.roll_no}</span>
+              <span class="att-name">${esc(s.name)}</span>
+            </div>
+            <div class="att-pal-group" role="group" aria-label="Roll ${s.roll_no} ${esc(s.name)} attendance">
+              <button type="button" class="att-pal-btn ${s.status === 'P' ? 'is-p' : ''}" data-pal="${s.id}|P" ${attCanEdit ? '' : 'disabled'}>P</button>
+              <button type="button" class="att-pal-btn ${s.status === 'A' ? 'is-a' : ''}" data-pal="${s.id}|A" ${attCanEdit ? '' : 'disabled'}>A</button>
+              <button type="button" class="att-pal-btn ${s.status === 'L' ? 'is-l' : ''}" data-pal="${s.id}|L" ${attCanEdit ? '' : 'disabled'}>L</button>
+            </div>
+          </div>`).join('');
+        wrap.querySelectorAll('[data-pal]').forEach((b) => {
+          b.onclick = () => {
+            const [sid, st] = b.dataset.pal.split('|');
+            const obj = attSheet.find((x) => String(x.id) === sid);
+            if (!obj) return;
+            obj.status = st;
+            syncRollInputs();
+            renderSheet();
+          };
+        });
+      };
+      const loadSheet = async () => {
+        const cid = +document.getElementById('at-cid').value;
+        const dt = document.getElementById('at-d').value;
+        if (!cid || !dt) return;
+        const seq = ++attReqSeq;
+        attLoadedCid = null;
+        attLoadedDate = '';
+        attSheet = [];
+        attCanEdit = false;
+        renderSheet();
+        try {
+          const res = await api(`/api/attendance/sheet?class_id=${cid}&date=${encodeURIComponent(dt)}`);
+          if (seq !== attReqSeq) return; // Discard stale out-of-order response!
+          attCanEdit = !!res.can_edit;
+          attMarked = Number(res.marked_count || 0);
+          attLoadedCid = cid;
+          attLoadedDate = dt;
+          attSheet = (res.students || []).map((s) => ({ ...s, status: s.status || 'P' }));
+          syncRollInputs();
+          renderSheet();
+        } catch (ex) {
+          if (seq !== attReqSeq) return;
+          attSheet = [];
+          attCanEdit = false;
+          renderSheet();
+          toast(ex.message, 'err');
+        }
+      };
+      document.getElementById('at-load-grid').onclick = loadSheet;
+      document.getElementById('at-cid').onchange = loadSheet;
+      document.getElementById('at-d').onchange = loadSheet;
+      document.getElementById('at-all-p').onclick = () => {
+        attSheet.forEach((s) => { s.status = 'P'; });
+        syncRollInputs();
+        renderSheet();
+      };
+      document.getElementById('at-grid-save').onclick = async (e) => {
+        const btn = e.currentTarget;
+        const saveCid = attLoadedCid;
+        const saveDate = attLoadedDate;
+        if (!saveCid || !saveDate || saveCid !== +document.getElementById('at-cid').value || saveDate !== document.getElementById('at-d').value) {
+          toast('Checklist out of date — reloading selected section.', 'err');
+          await loadSheet();
+          return;
+        }
+        const ab = attSheet.filter((s) => s.status === 'A').map((s) => s.roll_no);
+        const lt = attSheet.filter((s) => s.status === 'L').map((s) => s.roll_no);
+        await withBusy(btn, async () => {
+          try {
+            const res = await api('/api/attendance/mark', { method: 'POST', body: JSON.stringify({ class_id: saveCid, date: saveDate, absent_rolls: ab, late_rolls: lt }) });
+            showOut(res);
+            if (attLoadedCid === saveCid && attLoadedDate === saveDate) {
+              attMarked = attSheet.length;
+              renderSheet();
+            }
+            toast(res.is_override ? 'Attendance saved (Emergency Override logged).' : 'Attendance saved.', 'ok');
+          } catch (ex) { toast(ex.message, 'err'); }
+        });
+      };
       document.getElementById('att-f').onsubmit = async (e) => {
         e.preventDefault();
         const btn = e.currentTarget.querySelector('button[type="submit"]');
@@ -2777,7 +3267,9 @@
         await withBusy(btn, async () => {
           try {
             const res = await api('/api/attendance/mark', { method: 'POST', body: JSON.stringify({ class_id: +document.getElementById('at-cid').value, date: document.getElementById('at-d').value, absent_rolls: parseR('at-r'), late_rolls: parseR('at-lr') }) });
-            showOut(res); toast(res.is_override ? 'Attendance saved (Emergency Override logged).' : 'Attendance saved.', 'ok');
+            showOut(res);
+            await loadSheet();
+            toast(res.is_override ? 'Attendance saved (Emergency Override logged).' : 'Attendance saved.', 'ok');
           } catch (ex) { toast(ex.message, 'err'); }
         });
       };
@@ -2792,6 +3284,7 @@
           } catch (ex) { toast(ex.message, 'err'); }
         });
       };
+      loadSheet();
     } else if (state.opsTab === 'marks') {
       if (!state.classes.length) { body.innerHTML = '<p style="color:var(--bone-soft);">Add classes &amp; students first under Classes &amp; Students.</p>'; return; }
       const eligibleStudents = state.students.filter((s) => (s.is_active !== 0 && s.is_active !== false) && (isHead() || isCTOf(s.class_id)));
@@ -3095,14 +3588,16 @@
       slot.innerHTML = `<div class="pdf-viewer-card"><div style="font-size:13px;color:var(--bone-soft);">Loading ${esc(filename)}…</div></div>`;
       if (window.WBLoader) window.WBLoader.show('Loading PDF…');
       try {
-        const resp = await fetch(`${BRIDGE_URL}/api/pdfs/download/${encodeURIComponent(filename)}`, {
+        const resp = await fetchWithTimeout(`${BRIDGE_URL}/api/pdfs/download/${encodeURIComponent(filename)}`, {
           cache: 'no-store',
           headers: state.token ? { Authorization: `Bearer ${state.token}` } : {},
-        });
+        }, 60000);
+        if (resp.status === 401) { handleAuthExpired('Session ended. Please sign in again.'); return; }
         if (!resp.ok) throw new Error(`Could not load PDF (${resp.status})`);
         if (activeBlob) { try { URL.revokeObjectURL(activeBlob); } catch (_) {} activeBlob = null; }
         const blob = new Blob([await resp.arrayBuffer()], { type: 'application/pdf' });
         const url = URL.createObjectURL(blob);
+        const tabUrl = URL.createObjectURL(blob);
         activeBlob = url;
         _activeBlobUrls.push(url);
         slot.innerHTML = `
@@ -3110,7 +3605,7 @@
             <div class="row-between" style="flex-wrap:wrap;gap:8px;">
               <strong class="mono" style="font-size:13px;color:var(--paper);">${esc(filename)}</strong>
               <div class="row-wrap">
-                <a class="btn btn--sm btn--outline" href="${url}" target="_blank" rel="noopener">Open in tab</a>
+                <a class="btn btn--sm btn--outline" href="${tabUrl}" target="_blank" rel="noopener noreferrer">Open in tab</a>
                 <button type="button" class="btn btn--sm btn--chartreuse" id="pv-dl">Download</button>
                 <button type="button" class="btn btn--sm btn--outline" id="pv-close">Close</button>
               </div>
@@ -3167,6 +3662,7 @@
           <select id="arch-lbl" class="select" style="max-width:200px;">${state.sessionsMeta.map((s) => `<option value="${esc(s.label)}" ${state.archiveLabel === s.label ? 'selected' : ''}>${esc(s.label)} (${esc(s.status)})</option>`).join('')}</select>
           <select id="arch-res" class="select" style="max-width:180px;">${(isInspector() ? ['students','teachers','mdm','diary','pdfs'] : ['students','teachers','mdm','diary','chats','audit','pdfs']).map((r) => `<option value="${r}" ${state.archiveResource === r ? 'selected' : ''}>${r.toUpperCase()}</option>`).join('')}</select>
           <button type="button" id="arch-load" class="btn btn--sm btn--chartreuse">Load Read-Only Archive</button>
+          ${state.archiveRows.length && state.archiveResource !== 'pdfs' ? '<button type="button" id="arch-csv" class="btn btn--sm btn--outline">Export CSV</button><button type="button" id="arch-print" class="btn btn--sm btn--outline">Print</button>' : ''}
         </div>
         ${state.archiveRows.length
           ? (state.archiveResource === 'pdfs'
@@ -3205,14 +3701,23 @@
         } catch (ex) { toast(ex.message, 'err'); }
       });
     };
+    const archCsv = document.getElementById('arch-csv');
+    const archPrt = document.getElementById('arch-print');
+    if (archCsv || archPrt) {
+      const keys = Array.from(new Set(state.archiveRows.flatMap((r) => (r && typeof r === 'object' ? Object.keys(r) : []))));
+      const rows = state.archiveRows.map((r) => keys.map((k) => r[k]));
+      if (archCsv) archCsv.onclick = () => exportCsv(`archive_${state.archiveLabel}_${state.archiveResource}.csv`, keys, rows);
+      if (archPrt) archPrt.onclick = () => printTable(`Archive ${state.archiveLabel} — ${state.archiveResource.toUpperCase()}`, keys, rows);
+    }
     main.querySelectorAll('[data-adl]').forEach((b) => {
       b.onclick = async () => {
         if (window.WBLoader) window.WBLoader.show('Downloading PDF…');
         try {
-          const resp = await fetch(`${BRIDGE_URL}/api/sessions/archive/${encodeURIComponent(state.archiveLabel)}/pdf/${encodeURIComponent(b.dataset.adl)}`, {
+          const resp = await fetchWithTimeout(`${BRIDGE_URL}/api/sessions/archive/${encodeURIComponent(state.archiveLabel)}/pdf/${encodeURIComponent(b.dataset.adl)}`, {
             cache: 'no-store',
             headers: state.token ? { Authorization: `Bearer ${state.token}` } : {},
-          });
+          }, 60000);
+          if (resp.status === 401) { handleAuthExpired('Session ended. Please sign in again.'); return; }
           if (!resp.ok) throw new Error(`Download failed (${resp.status})`);
           const blob = await resp.blob();
           const url = URL.createObjectURL(blob);

@@ -22,7 +22,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
 
 import bcrypt
@@ -91,6 +91,7 @@ from school_tools import (
     update_syllabus_progress,
 )
 from agent import AI_PROVIDER, MODEL_NAME, execute_tool, get_ai_client, run_agent
+import agent as agent_mod
 
 _safe_session_label = safe_session_label
 
@@ -415,7 +416,7 @@ async def api_drive_oauth_start(
         raise HTTPException(status_code=503, detail="Turso registry is not configured on Render.")
 
     safe_origin = _allowed_frontend_origin(origin)
-    safe_path = return_path if return_path.startswith("/") and not return_path.startswith("//") and "://" not in return_path else "/"
+    safe_path = return_path if return_path.startswith("/") and not return_path.startswith("//") and "://" not in return_path and "\\" not in return_path else "/"
 
     if ticket:
         consumed = await asyncio.to_thread(tenant_registry.consume_oauth_ticket, ticket)
@@ -577,7 +578,27 @@ WRITE_TOOLS = {
     "export_report_card_pdf",
 }
 
+def _validate_pw_bytes(pw: str, label: str = "Password", min_len: int = 8) -> None:
+    if len(pw) < min_len:
+        raise HTTPException(status_code=400, detail=f"{label} must be at least {min_len} characters.")
+    if len(pw.encode("utf-8")) > 72:
+        raise HTTPException(status_code=400, detail=f"{label} is too long (max 72 bytes UTF-8).")
+
+
+def _is_valid_iso_date(raw: str) -> bool:
+    s = str(raw or "").strip()
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", s):
+        return False
+    try:
+        datetime.date.fromisoformat(s)
+        return True
+    except ValueError:
+        return False
+
+
 def _hash_password(pw: str) -> str:
+    if len(pw.encode("utf-8")) > 72:
+        raise HTTPException(status_code=400, detail="Password is too long (max 72 bytes UTF-8).")
     return bcrypt.hashpw(pw.encode("utf-8"), bcrypt.gensalt(rounds=12)).decode("utf-8")
 
 def _verify_password(pw: str, hashed: str) -> bool:
@@ -621,6 +642,8 @@ def _is_safe_filename_param(raw: str) -> bool:
     s = str(raw or "")
     if not s or s in (".", "..") or "/" in s or "\\" in s or ".." in s or "\x00" in s:
         return False
+    if any(ch in s for ch in ('"', ";", "\r", "\n")):
+        return False
     return Path(s).name == s
 
 
@@ -655,9 +678,16 @@ async def get_current_user(request: Request):
         raise HTTPException(status_code=401, detail="Session token missing valid school code. Please sign in again.")
 
     try:
-        store = await asyncio.to_thread(store_manager.get_store, sc)
+        store_cm = store_manager.acquire_store(sc)
+        store = await asyncio.to_thread(store_cm.__enter__)
     except StorageNotConfiguredError as e:
         raise HTTPException(status_code=401, detail=str(e))
+    except AttributeError:
+        try:
+            store = await asyncio.to_thread(store_manager.get_store, sc)
+            store_cm = None
+        except StorageNotConfiguredError as e:
+            raise HTTPException(status_code=401, detail=str(e))
 
     def _verify_user():
         with bind_tenant_store(store):
@@ -723,15 +753,25 @@ async def get_current_user(request: Request):
                 "_jti": payload.get("jti", ""),
             }
 
-    user_obj = await asyncio.to_thread(_verify_user)
-    with bind_tenant_store(store):
-        yield user_obj
+    try:
+        user_obj = await asyncio.to_thread(_verify_user)
+    except Exception:
+        if store_cm is not None:
+            store_cm.__exit__(None, None, None)
+        raise
+    try:
+        with bind_tenant_store(store):
+            yield user_obj
+    finally:
+        if store_cm is not None:
+            store_cm.__exit__(None, None, None)
 
 def _student_aes_key() -> bytes:
     raw = os.getenv("TENANT_MASTER_KEY", "").strip()
     if len(raw) >= 16:
         return _derive_aes_key(raw)
-    if tenant_registry.local_dev_mode:
+    is_prod = os.getenv("RENDER", "").strip().lower() == "true" or os.getenv("WB_ENV", "").strip().lower() == "production"
+    if tenant_registry.local_dev_mode and not is_prod:
         return _derive_aes_key("local-dev-only-test-key-0123456789")
     raise HTTPException(status_code=503, detail="TENANT_MASTER_KEY is not configured.")
 
@@ -900,7 +940,10 @@ def _compress_mdm_image(raw: bytes, orig_ext: str) -> tuple:
     try:
         import io
         from PIL import Image, ImageOps
+        Image.MAX_IMAGE_PIXELS = 25_000_000
         with Image.open(io.BytesIO(raw)) as im:
+            if im.size[0] * im.size[1] > 25_000_000:
+                raise HTTPException(status_code=400, detail="Image resolution too large (max 25 megapixels).")
             im = ImageOps.exif_transpose(im)
             if im.mode != "RGB":
                 im = im.convert("RGB")
@@ -1003,21 +1046,37 @@ def _check_tool_permission(user: dict, tool_name: str, args: dict) -> tuple:
         return False, False, "Teachers must be added via Posts & Teachers → Add Teacher (mandatory username & password)."
     if tool_name == "record_student_attendance":
         cname = str(args.get("class_name", "")).strip()
-        sec = str(args.get("section", "A")).strip()
+        sec = str(args.get("section", "") or "").strip()
         with get_conn() as conn:
             crow = _find_class_row(conn, cname, sec)
         if not crow:
-            return False, False, f"Class '{cname}-{sec}' not found."
+            return False, False, f"Class '{cname}{('-' + sec) if sec else ''}' not found."
         return _can_edit_module(user, "attendance", class_id=crow["id"])
+    if tool_name == "list_students":
+        if user.get("is_admin"):
+            return True, False, "HEAD_ROLE"
+        ct_ids = set(user.get("ct_class_ids", []))
+        if not ct_ids:
+            return False, False, "Student directory access via AI/tools is restricted to Admin / HM / TIC and assigned Class Teachers (CT)."
+        cname = str(args.get("class_name", "") or "").strip()
+        sec = str(args.get("section", "") or "").strip()
+        if cname:
+            with get_conn() as conn:
+                crow = _find_class_row(conn, cname, sec)
+            if not crow:
+                return False, False, f"Class '{cname}{('-' + sec) if sec else ''}' not found."
+            if crow["id"] not in ct_ids:
+                return False, False, "You can only list students in your own assigned Class Teacher section(s)."
+        return True, False, "CLASS_TEACHER"
     if tool_name in ("get_attendance_report", "generate_merit_list"):
         if user.get("is_admin"):
             return True, False, "HEAD_ROLE"
         cname = str(args.get("class_name", "")).strip()
-        sec = str(args.get("section", "A")).strip()
+        sec = str(args.get("section", "") or "").strip()
         with get_conn() as conn:
             crow = _find_class_row(conn, cname, sec)
         if not crow:
-            return False, False, f"Class '{cname}-{sec}' not found."
+            return False, False, f"Class '{cname}{('-' + sec) if sec else ''}' not found."
         if crow["id"] in user.get("ct_class_ids", []):
             return True, False, "CLASS_TEACHER"
         return False, False, "Restricted to Admin / HM / TIC or this section's own Class Teacher (CT)."
@@ -1133,6 +1192,7 @@ async def setup_complete(request: Request):
         raise HTTPException(status_code=400, detail="'custom_posts' must be a list of post names.")
     if not school_name or not admin_name or len(admin_user) < 3 or len(admin_pass) < 8:
         raise HTTPException(status_code=400, detail="School name, Admin name, username (min 3 chars) & password (min 8 chars) are required.")
+    _validate_pw_bytes(admin_pass, "Admin password", min_len=8)
 
     def _run_setup():
         with bind_school_code(sc) as store:
@@ -1200,7 +1260,8 @@ async def login(request: Request):
     password = str(body.get("password", ""))
     if not is_valid_school_code(sc):
         raise HTTPException(status_code=400, detail="Please enter a valid School Code.")
-    _check_rate_limit(f"login_acct:{sc}:{username.lower()}", max_hits=10, window_sec=60)
+    _check_rate_limit(f"login_ip_acct:{ip}:{sc}:{username.lower()}", max_hits=10, window_sec=60)
+    _check_rate_limit(f"login_acct:{sc}:{username.lower()}", max_hits=30, window_sec=60)
     pub = await asyncio.to_thread(tenant_registry.get_school_public, sc)
     if not pub or not pub["is_active"]:
         raise HTTPException(status_code=401, detail="Invalid School Code, username, or password.")
@@ -1414,6 +1475,7 @@ async def api_add_teacher(
     uname = login_username.strip()
     if len(uname) < 3 or len(login_password) < 8:
         raise HTTPException(status_code=400, detail="Username (min 3 chars) and password (min 8 chars) are mandatory for every teacher.")
+    _validate_pw_bytes(login_password, "Teacher password", min_len=8)
     parsed_subs = [_canonical_subject(s) for s in re.split(r"[,;/]+", subjects or "") if s.strip()]
     if not parsed_subs:
         raise HTTPException(status_code=400, detail="At least one subject is required.")
@@ -1624,9 +1686,9 @@ async def api_update_user(user_id: int, request: Request, user: dict = Depends(r
             pw_changed = False
             new_hash = u["password_hash"]
             if body.get("new_password"):
-                if len(str(body["new_password"])) < 8:
-                    raise HTTPException(status_code=400, detail="Password must be at least 8 characters.")
-                new_hash = _hash_password(str(body["new_password"]))
+                npw = str(body["new_password"])
+                _validate_pw_bytes(npw, "Password", min_len=8)
+                new_hash = _hash_password(npw)
                 pw_changed = True
 
             bump_sv = int(u["session_version"]) + (1 if (pw_changed or new_username != u["username"] or new_active == 0 or new_post_id != u["post_id"]) else 0)
@@ -1642,6 +1704,8 @@ async def api_update_user(user_id: int, request: Request, user: dict = Depends(r
                     conn.execute("UPDATE teachers SET designation=?, name=? WHERE id=?", (new_desig, new_name, u["teacher_id"]))
                 if u["teacher_id"] and "is_active" in body:
                     conn.execute("UPDATE teachers SET is_active=? WHERE id=?", (new_active, u["teacher_id"]))
+                    if new_active == 0:
+                        conn.execute("UPDATE classes SET class_teacher_id=NULL WHERE class_teacher_id=?", (u["teacher_id"],))
                 # Single-upload optimization: share transaction with UPDATE!
                 log_audit(user, "UPDATE_USER_ACCOUNT", new_username, before=before, after=after, ip_hint=ip, device_hint=ua, conn=conn)
             except sqlite3.IntegrityError:
@@ -1812,6 +1876,7 @@ async def api_save_student(request: Request, user: dict = Depends(require_head_r
             if custom_pw:
                 if len(custom_pw) < 6 or len(custom_pw) > 64:
                     raise HTTPException(status_code=400, detail="Student password must be 6–64 characters.")
+                _validate_pw_bytes(custom_pw, "Student password", min_len=6)
                 created_pw = custom_pw
             else:
                 created_pw = _gen_student_password()
@@ -1843,6 +1908,7 @@ async def api_ct_change_student_password(student_id: int, request: Request, user
     new_pw = str(body.get("new_password", "")).strip()
     if len(new_pw) < 6 or len(new_pw) > 64:
         raise HTTPException(status_code=400, detail="Student password must be 6–64 characters.")
+    _validate_pw_bytes(new_pw, "Student password", min_len=6)
 
     def _run():
         with get_conn() as conn:
@@ -1962,7 +2028,713 @@ async def api_add_remark(student_id: int, request: Request, user: dict = Depends
 
     return await asyncio.to_thread(_run)
 
+# ==============================================================================
+# BULK CSV / EXCEL (.xlsx) IMPORT (Q57: A, A, A, A — up to 500 rows, dry-run preview)
+# ==============================================================================
+MAX_BULK_BYTES = 5 * 1024 * 1024
+MAX_BULK_ROWS = 500
+MAX_TEACHER_BULK_ROWS = 25
+MAX_XLSX_UNZIPPED_BYTES = 25 * 1024 * 1024
+MAX_XLSX_ENTRIES = 200
+MAX_XLSX_SCAN_ROWS = 2000
+_USERNAME_RE = re.compile(r"^[A-Za-z0-9._\-@]{3,40}$")
+_FORMULA_PREFIX_RE = re.compile(r"^[=+\-@\t\r]")
+
+
+def _norm_header(h: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(h or "").strip().lower()).strip("_")
+
+
+def _cell_str(v: Any) -> str:
+    if v is None or isinstance(v, bool):
+        return ""
+    if isinstance(v, float):
+        if not (v == v and abs(v) != float("inf")):
+            return ""
+        if v.is_integer():
+            return str(int(v))
+        return str(v).strip()
+    if isinstance(v, datetime.datetime):
+        return v.strftime("%Y-%m-%d")
+    if isinstance(v, datetime.date):
+        return v.isoformat()
+    return str(v).strip()
+
+
+def _parse_strict_positive_int(raw: str) -> int:
+    s = str(raw or "").strip()
+    if not s:
+        raise ValueError("empty")
+    if re.fullmatch(r"\d+", s):
+        val = int(s)
+    elif re.fullmatch(r"\d+\.0+", s):
+        val = int(s.split(".", 1)[0])
+    else:
+        raise ValueError("not an integer")
+    if val < 1:
+        raise ValueError("must be >= 1")
+    return val
+
+
+def _validate_xlsx_zip_safety(raw: bytes) -> None:
+    """Block zip bombs and XML entity expansion (<!DOCTYPE / <!ENTITY) before openpyxl parses."""
+    import io as _io
+    import zipfile as _zf
+
+    try:
+        with _zf.ZipFile(_io.BytesIO(raw)) as z:
+            infos = z.infolist()
+            if len(infos) > MAX_XLSX_ENTRIES:
+                raise HTTPException(status_code=400, detail="Excel file contains too many internal entries.")
+            total_uncompressed = 0
+            for info in infos:
+                total_uncompressed += max(0, int(info.file_size or 0))
+                if total_uncompressed > MAX_XLSX_UNZIPPED_BYTES:
+                    raise HTTPException(status_code=400, detail="Excel file expands too large (max 25 MB uncompressed).")
+                lname = info.filename.lower()
+                if lname.endswith(".xml") or lname.endswith(".rels"):
+                    chunk = z.read(info.filename)[:131072].lower()
+                    if b"<!doctype" in chunk or b"<!entity" in chunk:
+                        raise HTTPException(status_code=400, detail="Excel file contains disallowed XML declarations.")
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=400, detail="Could not read .xlsx file. Make sure it is a valid Excel workbook.")
+
+
+def _parse_bulk_table_bytes(filename: str, raw: bytes, max_rows: int = MAX_BULK_ROWS) -> List[Tuple[int, Dict[str, str]]]:
+    """Parse .csv or .xlsx into [(excel_row_no, {normalized_header: str_val}), ...]."""
+    import csv as _csv
+    import io as _io
+
+    if len(raw) > MAX_BULK_BYTES:
+        raise HTTPException(status_code=400, detail="File exceeds 5 MB limit.")
+    ext = Path(filename or "").suffix.lower()
+    if ext not in (".csv", ".xlsx"):
+        raise HTTPException(status_code=400, detail="Only .csv and .xlsx Excel files are supported.")
+
+    hdr_row: Optional[List[str]] = None
+    out: List[Tuple[int, Dict[str, str]]] = []
+
+    def _consume_row(row_no: int, vals: List[Any]) -> None:
+        nonlocal hdr_row
+        if hdr_row is None:
+            hdr_row = [_norm_header(c) for c in vals]
+            return
+        d: Dict[str, str] = {}
+        has_any = False
+        for i, h in enumerate(hdr_row):
+            if not h:
+                continue
+            v = _cell_str(vals[i]) if i < len(vals) else ""
+            if v:
+                has_any = True
+            # Keep first non-empty value if header names repeat
+            if h not in d or (not d[h] and v):
+                d[h] = v
+        if has_any:
+            out.append((row_no, d))
+            if len(out) > max_rows:
+                raise HTTPException(status_code=400, detail=f"Too many rows (max {max_rows} per upload). Split into smaller files.")
+
+    if ext == ".csv":
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = raw.decode("latin-1", errors="replace")
+        reader = _csv.reader(_io.StringIO(text))
+        for idx, r in enumerate(reader, 1):
+            if idx > MAX_XLSX_SCAN_ROWS:
+                raise HTTPException(status_code=400, detail=f"File has too many rows to scan (max {MAX_XLSX_SCAN_ROWS}).")
+            _consume_row(idx, list(r))
+    else:
+        _validate_xlsx_zip_safety(raw)
+        try:
+            import openpyxl
+        except ImportError:
+            raise HTTPException(status_code=503, detail="Excel (.xlsx) support requires openpyxl on the server. Use CSV or redeploy.")
+        wb = None
+        try:
+            wb = openpyxl.load_workbook(_io.BytesIO(raw), read_only=True, data_only=True)
+            ws = wb.active
+            for idx, r in enumerate(ws.iter_rows(values_only=True), 1):
+                if idx > MAX_XLSX_SCAN_ROWS:
+                    raise HTTPException(status_code=400, detail=f"Excel sheet has too many rows to scan (max {MAX_XLSX_SCAN_ROWS}).")
+                _consume_row(idx, list(r))
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(status_code=400, detail="Could not read .xlsx file. Make sure it is a valid Excel workbook.")
+        finally:
+            if wb is not None:
+                try:
+                    wb.close()
+                except Exception:
+                    pass
+
+    if hdr_row is None:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if not any(hdr_row):
+        raise HTTPException(status_code=400, detail="First row must contain column headers.")
+    if not out:
+        raise HTTPException(status_code=400, detail="No data rows found below the header row.")
+    return out
+
+
+def _pick_col(d: Dict[str, str], *keys: str) -> str:
+    for k in keys:
+        if k in d and str(d[k]).strip() != "":
+            return str(d[k]).strip()
+    return ""
+
+
+def _build_students_xlsx_template(
+    target_class: Optional[Dict[str, Any]] = None,
+) -> bytes:
+    """Build a real .xlsx student bulk-import template (no password column)."""
+    import io as _io
+    try:
+        import openpyxl
+        from openpyxl.styles import Font, PatternFill, Alignment
+    except ImportError:
+        raise HTTPException(
+            status_code=503,
+            detail="Excel (.xlsx) template requires openpyxl on the server.",
+        )
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Students"
+
+    headers = [
+        "class_name",
+        "section",
+        "roll_no",
+        "name",
+        "banglar_shiksha_id",
+        "guardian_phone",
+    ]
+    ws.append(headers)
+    hdr_fill = PatternFill(start_color="E6E3D8", end_color="E6E3D8", fill_type="solid")
+    hdr_font = Font(bold=True, color="1F241E")
+    for col_idx in range(1, len(headers) + 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.fill = hdr_fill
+        cell.font = hdr_font
+        cell.alignment = Alignment(horizontal="left", vertical="center")
+    ws.row_dimensions[1].height = 22
+    ws.freeze_panes = "A2"
+
+    col_widths = {"A": 18, "B": 14, "C": 10, "D": 28, "E": 22, "F": 18}
+    for col_l, w in col_widths.items():
+        ws.column_dimensions[col_l].width = w
+
+    if target_class:
+        cname = str(target_class["class_name"]).strip()
+        sec = str(target_class["section"]).strip().upper()
+        if _FORMULA_PREFIX_RE.match(cname):
+            cname = "'" + cname
+        if _FORMULA_PREFIX_RE.match(sec):
+            sec = "'" + sec
+        for r_idx in range(2, 47):  # 45 ready-to-fill blank rows pre-tagged with section
+            c1 = ws.cell(row=r_idx, column=1, value=cname)
+            c2 = ws.cell(row=r_idx, column=2, value=sec)
+            c1.data_type = "s"
+            c2.data_type = "s"
+            ws.cell(row=r_idx, column=6).number_format = "@"
+    else:
+        examples = [
+            ["Class IX", "A", 1, "Aarav Sen", "BS123456", "9876500001"],
+            ["Class 11", "Science", 3, "Sourav Roy", "", "9876500003"],
+        ]
+        for ex in examples:
+            ws.append(ex)
+        for r_idx in range(2, 4):
+            ws.cell(row=r_idx, column=6).number_format = "@"
+
+    info = wb.create_sheet("Instructions")
+    info.column_dimensions["A"].width = 86
+    notes = [
+        ["The Learners Group — Bulk Student Import Template"],
+        [""],
+        ["1. Fill student rows on the 'Students' sheet (up to 500 rows per upload)."],
+        ["2. Required columns: class_name, section, roll_no, name. Optional: banglar_shiksha_id, guardian_phone."],
+        ["3. Default password: EVERY bulk-uploaded student ALWAYS gets password 'learner1234'."],
+        ["   Do NOT add a password column — any password column added manually will be ignored."],
+        ["4. Student IDs are auto-generated (e.g. 2609A01 or 2811S03 for Class 11/12 streams)."],
+        ["5. Unused blank template rows are ignored automatically when you upload."],
+        ["6. Class Teachers (CT) can only upload rows for their own assigned section."],
+        ["7. Admin / HM / TIC can upload for any section (missing classes/sections are auto-created)."],
+        ["8. Duplicate class+section+roll_no rows are skipped automatically."],
+    ]
+    if not target_class:
+        notes.append(["9. Delete or replace the 2 example rows on 'Students' before uploading."])
+    for n_row in notes:
+        info.append(n_row)
+    info["A1"].font = Font(bold=True, size=13)
+
+    buf = _io.BytesIO()
+    wb.save(buf)
+    wb.close()
+    return buf.getvalue()
+
+
+@app.get("/api/students/bulk-template")
+def api_students_bulk_template(
+    class_id: Optional[int] = None,
+    user: dict = Depends(require_non_inspector),
+):
+    """Download a section-wise (or whole-school for Head) .xlsx template with NO password column."""
+    is_head = bool(user.get("is_admin"))
+    ct_ids = set(int(x) for x in (user.get("ct_class_ids") or []))
+    if not is_head and not ct_ids:
+        raise HTTPException(
+            status_code=403,
+            detail="Only Admin/HM/TIC or an assigned Class Teacher can download the student bulk template.",
+        )
+
+    eff_cid = class_id
+    if not is_head and eff_cid is None:
+        if len(ct_ids) == 1:
+            eff_cid = next(iter(ct_ids))
+        else:
+            raise HTTPException(status_code=400, detail="Please select one of your assigned sections.")
+
+    if not is_head and int(eff_cid) not in ct_ids:
+        raise HTTPException(
+            status_code=403,
+            detail="Class Teachers can only download the template for their own assigned section.",
+        )
+
+    target_cls = None
+    if eff_cid is not None:
+        with get_conn(auto_sync=False) as conn:
+            row = conn.execute(
+                "SELECT id, class_name, section, is_active FROM classes WHERE id=?",
+                (int(eff_cid),),
+            ).fetchone()
+        if not row or not row["is_active"]:
+            raise HTTPException(status_code=404, detail="Active class section not found.")
+        target_cls = dict(row)
+
+    xlsx_bytes = _build_students_xlsx_template(target_cls)
+    if target_cls:
+        slug = re.sub(r"[^A-Za-z0-9]+", "_", f"{target_cls['class_name']}_{target_cls['section']}").strip("_")
+        fname = f"students_template_{slug}.xlsx"
+    else:
+        fname = "students_template_all_sections.xlsx"
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@app.post("/api/students/bulk-import")
+async def api_bulk_import_students(
+    request: Request,
+    file: UploadFile = File(...),
+    dry_run: str = Form("0"),
+    class_id: str = Form(""),
+    user: dict = Depends(require_non_inspector),
+):
+    """Refined Q57: CT scoped strictly to own section(s); Head whole-school w/ auto-create;
+    ALWAYS forces learner1234 with 1-hash-per-batch bcrypt optimization (fast on Render Free)."""
+    ip, ua = _client_meta(request)
+    is_head = bool(user.get("is_admin"))
+    ct_ids = set(int(x) for x in (user.get("ct_class_ids") or []))
+    if not is_head and not ct_ids:
+        raise HTTPException(
+            status_code=403,
+            detail="Only Admin/HM/TIC or an assigned Class Teacher can bulk-import students.",
+        )
+
+    target_cid: Optional[int] = None
+    if str(class_id or "").strip():
+        try:
+            target_cid = int(str(class_id).strip())
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid class_id.")
+        if not is_head and target_cid not in ct_ids:
+            raise HTTPException(
+                status_code=403,
+                detail="Class Teachers can only import students into their own assigned section.",
+            )
+
+    is_dry = str(dry_run or "0").strip().lower() in ("1", "true", "yes")
+    raw = await file.read()
+    rows = _parse_bulk_table_bytes(file.filename or "students.csv", raw)
+
+    def _run():
+        t0 = time.monotonic()
+        valid_items: List[Dict[str, Any]] = []
+        skipped_items: List[Dict[str, Any]] = []
+        classes_to_create: List[str] = []
+        created_classes_set = set()
+        seen_class_roll = set()
+        seen_uid = set()
+        password_col_ignored = False
+        filled_rows_count = 0
+
+        with get_conn(auto_sync=not is_dry) as conn:
+            cls_rows = conn.execute("SELECT id, class_name, section, is_active FROM classes").fetchall()
+            cls_map = {(r["class_name"].strip().lower(), r["section"].strip().upper()): r for r in cls_rows}
+            existing_rolls = set()
+            for r in conn.execute("SELECT class_id, roll_no FROM students").fetchall():
+                existing_rolls.add((r["class_id"], int(r["roll_no"])))
+            existing_uids = {str(r[0]).strip().upper() for r in conn.execute("SELECT student_uid FROM students WHERE student_uid IS NOT NULL").fetchall()}
+
+            for row_no, r in rows:
+                cname = _pick_col(r, "class_name", "class", "cls", "grade")
+                sec = _pick_col(r, "section", "sec", "stream").upper()
+                roll_raw = _pick_col(r, "roll_no", "roll", "roll_number")
+                sname = _pick_col(r, "name", "student_name", "full_name")
+                bsid = _pick_col(r, "banglar_shiksha_id", "bsid", "banglar_shiksha")
+                phone = _pick_col(r, "guardian_phone", "phone", "mobile", "contact")
+                pw_raw = _pick_col(r, "password", "pw")
+
+                # Silently skip untouched pre-filled template rows (only class_name/section set)
+                if not roll_raw and not sname and not bsid and not phone:
+                    continue
+                filled_rows_count += 1
+                if pw_raw:
+                    password_col_ignored = True
+
+                if not cname or not sname or not roll_raw:
+                    skipped_items.append({"row": row_no, "name": sname or "—", "reason": "Missing required class_name, roll_no, or name."})
+                    continue
+                if not sec:
+                    skipped_items.append({"row": row_no, "name": sname, "reason": "Missing required section (e.g. A, B, Science, Commerce, Arts)."})
+                    continue
+                if len(cname) > 60 or len(sname) > 120 or len(bsid) > 40 or len(phone) > 24:
+                    skipped_items.append({"row": row_no, "name": sname[:40], "reason": "Field too long (max class 60, name 120, BSID 40, phone 24 chars)."})
+                    continue
+                if not (1 <= len(sec) <= 12):
+                    skipped_items.append({"row": row_no, "name": sname, "reason": f"Section '{sec}' must be 1–12 chars."})
+                    continue
+                try:
+                    roll_no = _parse_strict_positive_int(roll_raw)
+                except Exception:
+                    skipped_items.append({"row": row_no, "name": sname, "reason": f"Invalid roll_no '{roll_raw}' (must be a positive whole number)."})
+                    continue
+
+                ckey = (cname.lower(), sec)
+                crow = cls_map.get(ckey)
+                cls_lbl = f"{cname}-{sec}"
+
+                # Strict CT section-scoped enforcement (blocks other sections & auto-create)
+                if not is_head:
+                    if not crow:
+                        skipped_items.append({"row": row_no, "name": sname, "reason": f"Blocked: Class '{cls_lbl}' does not exist (CTs cannot create classes)."})
+                        continue
+                    if int(crow["id"]) not in ct_ids:
+                        skipped_items.append({"row": row_no, "name": sname, "reason": f"Blocked: '{cls_lbl}' is not your assigned Class Teacher section."})
+                        continue
+
+                if target_cid is not None:
+                    if not crow or int(crow["id"]) != target_cid:
+                        skipped_items.append({"row": row_no, "name": sname, "reason": f"Skipped: '{cls_lbl}' does not match the selected section template."})
+                        continue
+
+                if crow and not crow["is_active"]:
+                    skipped_items.append({"row": row_no, "name": sname, "reason": f"Class '{cls_lbl}' is archived."})
+                    continue
+                if crow and (crow["id"], roll_no) in existing_rolls:
+                    skipped_items.append({"row": row_no, "name": sname, "reason": f"Duplicate: {cls_lbl} Roll {roll_no} already exists."})
+                    continue
+                if (ckey, roll_no) in seen_class_roll:
+                    skipped_items.append({"row": row_no, "name": sname, "reason": f"Duplicate in file: {cls_lbl} Roll {roll_no}."})
+                    continue
+
+                uid = _gen_student_uid_for_class(cname, sec, roll_no)
+                if uid.upper() in existing_uids or uid.upper() in seen_uid:
+                    skipped_items.append({"row": row_no, "name": sname, "reason": f"Student ID '{uid}' already exists (Option 2B)."})
+                    continue
+
+                if not crow and ckey not in created_classes_set:
+                    created_classes_set.add(ckey)
+                    classes_to_create.append(cls_lbl)
+
+                seen_class_roll.add((ckey, roll_no))
+                seen_uid.add(uid.upper())
+                valid_items.append({
+                    "row": row_no,
+                    "class_name": cname,
+                    "section": sec,
+                    "class_label": cls_lbl,
+                    "roll_no": roll_no,
+                    "name": sname,
+                    "banglar_shiksha_id": bsid,
+                    "guardian_phone": phone,
+                    "student_uid": uid,
+                })
+
+            if filled_rows_count == 0:
+                raise HTTPException(status_code=400, detail="No student rows filled in the file. Enter at least one student's roll number and name.")
+
+        # Compute 1-hash-per-batch bcrypt(12) OUTSIDE the DB lock so concurrent school reads are never blocked!
+        batch_pw_hash = ""
+        aes_key = b""
+        if not is_dry and valid_items:
+            batch_pw_hash = _hash_password(DEFAULT_STUDENT_PASSWORD)
+            aes_key = _student_aes_key()
+
+        imported_count = 0
+        if not is_dry and valid_items:
+            with get_conn(auto_sync=True) as conn:
+                cls_rows = conn.execute("SELECT id, class_name, section, is_active FROM classes").fetchall()
+                cls_map = {(r["class_name"].strip().lower(), r["section"].strip().upper()): r for r in cls_rows}
+                for item in valid_items:
+                    ckey = (item["class_name"].lower(), item["section"])
+                    crow = cls_map.get(ckey)
+                    if not crow:
+                        cur_c = conn.execute(
+                            """INSERT INTO classes (class_name, section, class_teacher_id, room_no, next_class_label, is_active)
+                               VALUES (?, ?, NULL, '', 'Passed Out', 1)""",
+                            (item["class_name"], item["section"]),
+                        )
+                        cid = cur_c.lastrowid
+                        cls_map[ckey] = {"id": cid, "class_name": item["class_name"], "section": item["section"], "is_active": 1}
+                    else:
+                        cid = crow["id"]
+                    ct_b64, nonce_b64 = _encrypt_token(DEFAULT_STUDENT_PASSWORD, aes_key)
+                    try:
+                        conn.execute(
+                            """INSERT INTO students (class_id, roll_no, name, banglar_shiksha_id, guardian_phone,
+                               student_uid, student_pw_hash, student_pw_enc, student_pw_nonce, student_sv, is_active)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1)""",
+                            (cid, item["roll_no"], item["name"], item["banglar_shiksha_id"], item["guardian_phone"],
+                             item["student_uid"], batch_pw_hash, ct_b64, nonce_b64),
+                        )
+                        imported_count += 1
+                    except sqlite3.IntegrityError:
+                        skipped_items.append({"row": item["row"], "name": item["name"], "reason": f"Conflict: {item['class_label']} Roll {item['roll_no']} or ID '{item['student_uid']}' already exists."})
+                log_audit(
+                    user, "BULK_IMPORT_STUDENTS", f"{imported_count} students",
+                    after={
+                        "imported": imported_count,
+                        "skipped": len(skipped_items),
+                        "auto_created_classes": classes_to_create,
+                        "target_class_id": target_cid,
+                        "password_col_ignored": password_col_ignored,
+                        "batch_single_hash": True,
+                    },
+                    ip_hint=ip, device_hint=ua, conn=conn,
+                )
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        # Never return plaintext passwords inside bulk preview/response JSON
+        preview_valid = [
+            {
+                "row": it["row"],
+                "class_label": it["class_label"],
+                "roll_no": it["roll_no"],
+                "name": it["name"],
+                "student_uid": it["student_uid"],
+                "password_mode": "learner1234",
+            }
+            for it in valid_items
+        ]
+        return {
+            "status": "ok",
+            "dry_run": is_dry,
+            "total_rows": filled_rows_count,
+            "valid_count": len(valid_items),
+            "imported_count": imported_count,
+            "skipped_count": len(skipped_items),
+            "auto_created_classes": classes_to_create,
+            "password_forced_default": True,
+            "password_column_ignored": password_col_ignored,
+            "elapsed_ms": elapsed_ms,
+            "valid": preview_valid,
+            "skipped": skipped_items,
+        }
+
+    return await asyncio.to_thread(_run)
+
+
+@app.post("/api/teachers/bulk-import")
+async def api_bulk_import_teachers(
+    request: Request,
+    file: UploadFile = File(...),
+    dry_run: str = Form("0"),
+    user: dict = Depends(require_super_admin),
+):
+    """Q57/Q58: Admin-ONLY (matches Add Teacher Q12/Q13), max 25 teachers/batch so Render Free stays responsive,
+    Q1=A skip duplicates, Q3=A explicit password min 8 chars / <=72 UTF-8 bytes, bcrypt computed outside DB lock."""
+    ip, ua = _client_meta(request)
+    is_dry = str(dry_run or "0").strip().lower() in ("1", "true", "yes")
+    raw = await file.read()
+    rows = _parse_bulk_table_bytes(file.filename or "teachers.csv", raw, max_rows=MAX_TEACHER_BULK_ROWS)
+
+    def _run():
+        valid_items: List[Dict[str, Any]] = []
+        skipped_items: List[Dict[str, Any]] = []
+        seen_codes = set()
+        seen_users = set()
+
+        with get_conn(auto_sync=False) as conn:
+            post_rows = conn.execute(
+                "SELECT id, name, is_head_role, is_super_admin, COALESCE(is_inspector, 0) AS is_inspector FROM posts WHERE is_active=1"
+            ).fetchall()
+            post_map = {r["name"].strip().lower(): r for r in post_rows}
+            existing_codes = {str(r[0]).strip().upper() for r in conn.execute("SELECT short_code FROM teachers").fetchall()}
+            existing_users = {str(r[0]).strip().lower() for r in conn.execute("SELECT username FROM users").fetchall()}
+
+            for row_no, r in rows:
+                name = _pick_col(r, "name", "teacher_name", "full_name")
+                sc = _pick_col(r, "short_code", "code").upper()
+                desig = _pick_col(r, "designation", "post", "role") or "Assistant Teacher"
+                subjects = _pick_col(r, "subjects", "subject")
+                uname = _pick_col(r, "username", "login_username", "user")
+                pw = _pick_col(r, "password", "login_password", "pass", "pw")
+                phone = _pick_col(r, "phone", "mobile", "contact")
+                mp_raw = _pick_col(r, "max_periods_per_week", "max_periods") or "28"
+
+                if not name or not (1 <= len(sc) <= 10):
+                    skipped_items.append({"row": row_no, "name": name[:40] or "—", "reason": "Missing name or valid short_code (1–10 chars)."})
+                    continue
+                if len(name) > 120 or len(phone) > 24:
+                    skipped_items.append({"row": row_no, "name": name[:40], "reason": "Field too long (max name 120, phone 24 chars)."})
+                    continue
+                if not _USERNAME_RE.match(uname):
+                    skipped_items.append({"row": row_no, "name": name, "reason": "Username must be 3–40 chars (letters, digits, ., _, -, @; no spaces)."})
+                    continue
+                if len(pw) < 8:
+                    skipped_items.append({"row": row_no, "name": name, "reason": "Password is required (min 8 chars, Q3=A)."})
+                    continue
+                if len(pw.encode("utf-8")) > 72:
+                    skipped_items.append({"row": row_no, "name": name, "reason": "Password is too long (max 72 bytes UTF-8)."})
+                    continue
+                parsed_subs = [_canonical_subject(s) for s in re.split(r"[,;/]+", subjects or "") if s.strip()]
+                if not parsed_subs:
+                    skipped_items.append({"row": row_no, "name": name, "reason": "At least one subject is required."})
+                    continue
+                prow = post_map.get(desig.lower())
+                if not prow:
+                    skipped_items.append({"row": row_no, "name": name, "reason": f"Post '{desig}' not found or inactive."})
+                    continue
+                if prow["is_super_admin"] or prow["is_inspector"]:
+                    skipped_items.append({"row": row_no, "name": name, "reason": f"Cannot assign non-teaching post '{prow['name']}' via teacher import."})
+                    continue
+                try:
+                    max_p = max(1, min(48, int(float(mp_raw))))
+                except Exception:
+                    max_p = 28
+                if sc in existing_codes or sc in seen_codes:
+                    skipped_items.append({"row": row_no, "name": name, "reason": f"Duplicate short_code '{sc}'."})
+                    continue
+                if uname.lower() in existing_users or uname.lower() in seen_users:
+                    skipped_items.append({"row": row_no, "name": name, "reason": f"Duplicate username '{uname}'."})
+                    continue
+
+                seen_codes.add(sc)
+                seen_users.add(uname.lower())
+                valid_items.append({
+                    "row": row_no,
+                    "name": name,
+                    "short_code": sc,
+                    "post_id": prow["id"],
+                    "post_name": prow["name"],
+                    "is_head_role": int(bool(prow["is_head_role"])),
+                    "subjects": parsed_subs,
+                    "max_periods_per_week": max_p,
+                    "phone": phone,
+                    "username": uname,
+                    "password": pw,
+                })
+
+        # Compute bcrypt hashes OUTSIDE the DB lock so school reads/writes never stall!
+        pw_hashes: List[str] = []
+        if not is_dry and valid_items:
+            pw_hashes = [_hash_password(it["password"]) for it in valid_items]
+
+        imported_count = 0
+        if not is_dry and valid_items:
+            with get_conn(auto_sync=True) as conn:
+                for it, pw_hash in zip(valid_items, pw_hashes):
+                    try:
+                        cur_t = conn.execute(
+                            """INSERT INTO teachers (name, short_code, designation, subjects, max_periods_per_week, photo_path, phone, is_active)
+                               VALUES (?, ?, ?, ?, ?, '', ?, 1)""",
+                            (it["name"], it["short_code"], it["post_name"], json.dumps(it["subjects"], ensure_ascii=False),
+                             it["max_periods_per_week"], it["phone"]),
+                        )
+                        tid = cur_t.lastrowid
+                        conn.execute(
+                            """INSERT INTO users (username, password_hash, full_name, post_id, teacher_id, is_admin, is_super_admin, is_active, session_version, created_at)
+                               VALUES (?, ?, ?, ?, ?, ?, 0, 1, 1, ?)""",
+                            (it["username"], pw_hash, it["name"], it["post_id"], tid, it["is_head_role"], now_ist_str()),
+                        )
+                        imported_count += 1
+                    except sqlite3.IntegrityError:
+                        skipped_items.append({"row": it["row"], "name": it["name"], "reason": f"Conflict: '{it['short_code']}' or username '{it['username']}' already exists."})
+                log_audit(
+                    user, "BULK_IMPORT_TEACHERS", f"{imported_count} teachers",
+                    after={"imported": imported_count, "skipped": len(skipped_items)},
+                    ip_hint=ip, device_hint=ua, conn=conn,
+                )
+
+        preview_valid = [
+            {
+                "row": it["row"],
+                "name": it["name"],
+                "short_code": it["short_code"],
+                "post_name": it["post_name"],
+                "username": it["username"],
+                "subjects": ", ".join(it["subjects"]),
+            }
+            for it in valid_items
+        ]
+        return {
+            "status": "ok",
+            "dry_run": is_dry,
+            "total_rows": len(rows),
+            "valid_count": len(valid_items),
+            "imported_count": imported_count,
+            "skipped_count": len(skipped_items),
+            "valid": preview_valid,
+            "skipped": skipped_items,
+        }
+
+    return await asyncio.to_thread(_run)
+
+
 # ---------- CT-Locked Daily Attendance ----------
+@app.get("/api/attendance/sheet")
+def api_get_attendance_sheet(class_id: int, date: str, user: dict = Depends(require_non_inspector)):
+    """Q57: Load active students for a class/date with saved P/A/L statuses for the 1-tap attendance grid."""
+    date_str = str(date or "").strip()
+    if not _is_valid_iso_date(date_str):
+        raise HTTPException(status_code=400, detail="Valid calendar date (YYYY-MM-DD) is required.")
+    allowed, is_override, reason = _can_edit_module(user, "attendance", class_id=class_id)
+    with get_conn() as conn:
+        crow = conn.execute("SELECT id, class_name, section FROM classes WHERE id=? AND is_active=1", (class_id,)).fetchone()
+        if not crow:
+            raise HTTPException(status_code=404, detail="Class not found or inactive.")
+        rows = conn.execute(
+            """SELECT s.id, s.roll_no, s.name, COALESCE(a.status, '') AS status
+               FROM students s
+               LEFT JOIN attendance a ON a.student_id=s.id AND a.date=?
+               WHERE s.class_id=? AND s.is_active=1
+               ORDER BY s.roll_no""",
+            (date_str, class_id),
+        ).fetchall()
+    students = [dict(r) for r in rows]
+    marked_count = sum(1 for r in students if r["status"])
+    return {
+        "status": "ok",
+        "class_id": class_id,
+        "class_label": f"{crow['class_name']}-{crow['section']}",
+        "date": date_str,
+        "can_edit": bool(allowed),
+        "is_override": bool(is_override),
+        "edit_reason": "" if allowed else reason,
+        "marked_count": marked_count,
+        "students": students,
+    }
+
+
 @app.post("/api/attendance/mark")
 async def api_mark_attendance(request: Request, user: dict = Depends(require_non_inspector)):
     ip, ua = _client_meta(request)
@@ -1974,8 +2746,16 @@ async def api_mark_attendance(request: Request, user: dict = Depends(require_non
         date_str = str(body["date"]).strip()
     except (KeyError, TypeError, ValueError):
         raise HTTPException(status_code=400, detail="Valid numeric class_id and date (YYYY-MM-DD) are required.")
-    absent_rolls = body.get("absent_rolls") or []
-    late_rolls = body.get("late_rolls") or []
+    if not _is_valid_iso_date(date_str):
+        raise HTTPException(status_code=400, detail="Valid calendar date (YYYY-MM-DD) is required.")
+    absent_rolls = body.get("absent_rolls") if body.get("absent_rolls") is not None else []
+    late_rolls = body.get("late_rolls") if body.get("late_rolls") is not None else []
+    if not isinstance(absent_rolls, list) or not isinstance(late_rolls, list):
+        raise HTTPException(status_code=400, detail="absent_rolls and late_rolls must be lists of roll numbers.")
+    for lst in (absent_rolls, late_rolls):
+        for rv in lst:
+            if isinstance(rv, bool) or not isinstance(rv, int) or rv < 1:
+                raise HTTPException(status_code=400, detail="Roll numbers must be positive whole integers.")
     def _run_att():
         allowed, is_override, reason = _can_edit_module(user, "attendance", class_id=class_id)
         if not allowed:
@@ -2079,11 +2859,14 @@ def _redact_sensitive_tool_output(user: dict, tool_name: str, res: dict) -> dict
     elif tool_name == "list_students" and isinstance(res.get("students"), list):
         ct_ids = set(user.get("ct_class_ids", []))
         with get_conn() as conn:
-            cmap = {f"{r['class_name']}-{r['section']}".lower(): r["id"] for r in conn.execute("SELECT id, class_name, section FROM classes").fetchall()}
+            cmap = {f"{r['class_name']}-{r['section']}".lower(): r["id"] for r in conn.execute("SELECT id, class_name, section FROM classes WHERE is_active=1 ORDER BY id").fetchall()}
+        kept_students = []
         for s in res["students"]:
             cid = cmap.get(f"{s.get('class_name','')}-{s.get('section','')}".lower())
-            if cid not in ct_ids:
-                s["guardian_phone"] = ""
+            if cid in ct_ids:
+                kept_students.append(s)
+        res["students"] = kept_students
+        res["total_students"] = len(kept_students)
     elif tool_name == "get_attendance_report":
         with get_conn() as conn:
             crow = _find_class_row(conn, str(res.get("class", "")))
@@ -2094,13 +2877,13 @@ def _redact_sensitive_tool_output(user: dict, tool_name: str, res: dict) -> dict
                         rec["guardian_phone"] = ""
     elif tool_name == "get_syllabus_summary" and isinstance(res.get("records"), list):
         # Q19: regular teachers see only their own subjects or CT sections
-        user_subs = {s.lower() for s in user.get("subjects", [])}
+        user_subs = {_canonical_subject(s).lower() for s in user.get("subjects", [])}
         ct_ids = set(user.get("ct_class_ids", []))
         with get_conn() as conn:
-            cmap = {f"{r['class_name']}-{r['section']}".lower(): r["id"] for r in conn.execute("SELECT id, class_name, section FROM classes WHERE is_active=1").fetchall()}
+            cmap = {f"{r['class_name']}-{r['section']}".lower(): r["id"] for r in conn.execute("SELECT id, class_name, section FROM classes WHERE is_active=1 ORDER BY id").fetchall()}
         kept = [
             rec for rec in res["records"]
-            if str(rec.get("subject", "")).lower() in user_subs
+            if _canonical_subject(str(rec.get("subject", ""))).lower() in user_subs
             or cmap.get(f"{rec.get('class_name','')}-{rec.get('section','')}".lower()) in ct_ids
         ]
         res["records"] = kept
@@ -2110,11 +2893,16 @@ def _redact_sensitive_tool_output(user: dict, tool_name: str, res: dict) -> dict
     return res
 
 def _enforce_server_tool_args(user: dict, tool_name: str, args: dict) -> dict:
-    """Enforce server-owned arguments that neither client nor AI may override (Q42 = A)."""
+    """Enforce server-owned arguments that neither client nor AI may override (Q42 = A, H-C2)."""
     clean = dict(args or {})
     if tool_name == "export_invigilation_roster_pdf":
         # Strictly strip any client/AI-supplied include_phone; only Head roles see teacher phones!
         clean["include_phone"] = bool(user.get("is_admin"))
+    if tool_name in ("export_routine_pdf", "export_invigilation_roster_pdf", "export_notice_pdf", "export_report_card_pdf"):
+        if not user.get("is_admin"):
+            clean.pop("school_name", None)
+        elif "school_name" in clean and clean["school_name"] is not None:
+            clean["school_name"] = str(clean["school_name"]).strip()[:120]
     return clean
 
 
@@ -2177,18 +2965,25 @@ async def api_ai_chat(request: Request, user: dict = Depends(require_non_inspect
         elif isinstance(raw_args, dict):
             parsed = dict(raw_args)
         else:
-            parsed = {}
+            return {"status": "error", "error": f"Arguments for '{name}' must be a JSON object."}, []
+        if not isinstance(parsed, dict):
+            return {"status": "error", "error": f"Arguments for '{name}' must be a JSON object."}, []
         # Enforce centralized RBAC + server-owned args on EVERY tool call without mutating globals!
         allowed, is_override, reason = _check_tool_permission(user, name, parsed)
         if not allowed:
             return {"status": "error", "error": f"Permission denied: {reason}"}, []
         parsed = _enforce_server_tool_args(user, name, parsed)
         if name in WRITE_TOOLS:
+            if len(pending_proposals) >= 3:
+                return {"status": "error", "error": "Max 3 pending proposals allowed per message. Wait for user confirmation."}, []
             pid = secrets.token_urlsafe(10)
             tag = " [EMERGENCY OVERRIDE]" if is_override else ""
             warn = " [REPLACES existing routine for target classes]" if name == "generate_master_routine" else ""
             preview = f"Execute '{name}'{tag}{warn} with arguments: {json.dumps(parsed, ensure_ascii=False)}"
             with get_conn() as conn:
+                pend_cnt = conn.execute("SELECT COUNT(*) FROM ai_pending_actions WHERE user_id=? AND status='pending'", (user["id"],)).fetchone()[0]
+                if pend_cnt >= 10:
+                    return {"status": "error", "error": "You already have 10 pending proposals. Approve or cancel them before creating more."}, []
                 conn.execute(
                     """INSERT INTO ai_pending_actions (proposal_id, user_id, tool_name, args_json, preview_text, status, created_at)
                        VALUES (?, ?, ?, ?, ?, 'pending', ?)""",
@@ -2215,7 +3010,7 @@ async def api_ai_chat(request: Request, user: dict = Depends(require_non_inspect
     log_audit(user, "AI_CHAT", message[:100], details={"pending_count": len(pending_proposals)}, ip_hint=ip, device_hint=ua)
     return {
         "status": "ok",
-        "engine": MODEL_NAME,
+        "engine": agent_mod.get_active_model_name() if hasattr(agent_mod, "get_active_model_name") else MODEL_NAME,
         "reply": reply,
         "pending_approvals": pending_proposals,
         "tool_trace": [{k: v for k, v in t.items() if k != "result"} for t in trace],
@@ -2271,8 +3066,9 @@ def api_ai_approve(proposal_id: str, request: Request, user: dict = Depends(requ
         raise
     _record_pdf_metadata(tname, safe_args, res, user)
     res = _redact_sensitive_tool_output(user, tname, res)
+    final_status = "failed" if (isinstance(res, dict) and res.get("status") == "error") else "approved"
     with get_conn() as conn:
-        conn.execute("UPDATE ai_pending_actions SET status='approved' WHERE proposal_id=?", (proposal_id,))
+        conn.execute("UPDATE ai_pending_actions SET status=? WHERE proposal_id=?", (final_status, proposal_id))
         conn.commit()
     act_lbl = f"AI_APPROVED_OVERRIDE:{tname}" if is_override else f"AI_APPROVED:{tname}"
     log_audit(user, act_lbl, proposal_id, after={"args": safe_args, "status": res.get("status"), "override": is_override}, ip_hint=ip, device_hint=ua)
@@ -2629,6 +3425,7 @@ async def api_create_inspector(request: Request, user: dict = Depends(require_su
     password = str(body.get("password", ""))
     if not full_name or len(username) < 3 or len(password) < 8:
         raise HTTPException(status_code=400, detail="Full name, username (min 3 chars), and password (min 8 chars) are required.")
+    _validate_pw_bytes(password, "Inspector password", min_len=8)
 
     def _run():
         pw_hash = _hash_password(password)
@@ -2742,8 +3539,8 @@ async def api_create_diary(
         raise HTTPException(status_code=400, detail=f"Entry type must be one of: {sorted(ALLOWED_DIARY_TYPES)}")
     subj = _canonical_subject(subject.strip())
     edate = entry_date.strip() or today_ist_iso()
-    if not re.match(r"^\d{4}-\d{2}-\d{2}$", edate):
-        raise HTTPException(status_code=400, detail="Date must be YYYY-MM-DD.")
+    if not _is_valid_iso_date(edate):
+        raise HTTPException(status_code=400, detail="Date must be a valid calendar date (YYYY-MM-DD).")
     body = body_text.strip()
     if not body:
         raise HTTPException(status_code=400, detail="Diary description cannot be empty.")
@@ -2850,24 +3647,26 @@ def _mdm_cutoff_date() -> str:
 
 
 def _cleanup_expired_mdm_photos() -> str:
-    """Permanently delete MDM photos older than 7 days from Drive FIRST, then SQLite (Q43)."""
+    """Permanently delete MDM photos older than 7 days from Drive FIRST, then SQLite (Q43, M2 rollover-safe)."""
     cutoff = _mdm_cutoff_date()
+    store = get_active_store()
+    lbl = store.get_current_session()
     with get_conn() as conn:
         stale_rows = conn.execute(
             "SELECT id, filename FROM mdm_photos WHERE date < ? ORDER BY date ASC LIMIT 10",
             (cutoff,),
         ).fetchall()
     if stale_rows:
-        store = get_active_store()
-        deleted_ids: List[int] = []
+        deleted_fnames: List[str] = []
         for r in stale_rows:
             fn = r["filename"]
-            if not fn or store.delete_session_file("mdm_photos", fn):
-                deleted_ids.append(int(r["id"]))
-        if deleted_ids:
-            ph = ",".join("?" for _ in deleted_ids)
+            if fn and store.delete_session_file("mdm_photos", fn, label=lbl):
+                deleted_fnames.append(fn)
+        if deleted_fnames:
+            ph = ",".join("?" for _ in deleted_fnames)
             with get_conn() as conn:
-                conn.execute(f"DELETE FROM mdm_photos WHERE id IN ({ph})", tuple(deleted_ids))
+                if store.get_current_session() == lbl:
+                    conn.execute(f"DELETE FROM mdm_photos WHERE filename IN ({ph}) AND date < ?", tuple(deleted_fnames) + (cutoff,))
     return cutoff
 
 
@@ -2895,8 +3694,8 @@ async def api_upload_mdm_photo(
     if not (user.get("is_admin") or "mdm" in post_low or "mid-day" in post_low):
         raise HTTPException(status_code=403, detail="Only MDM In-Charge or Admin/HM/TIC can upload MDM photos.")
     pdate = date.strip() or today_ist_iso()
-    if not re.match(r"^\d{4}-\d{2}-\d{2}$", pdate):
-        raise HTTPException(status_code=400, detail="Date must be YYYY-MM-DD.")
+    if not _is_valid_iso_date(pdate):
+        raise HTTPException(status_code=400, detail="Date must be a valid calendar date (YYYY-MM-DD).")
     cutoff = await asyncio.to_thread(_cleanup_expired_mdm_photos)
     if pdate < cutoff:
         raise HTTPException(status_code=400, detail=f"MDM photos are kept for the last {MDM_RETENTION_DAYS} days only (on or after {cutoff}).")
@@ -3086,9 +3885,16 @@ async def get_current_student(request: Request):
     if not is_valid_school_code(sc):
         raise HTTPException(status_code=401, detail="Invalid school code in token.")
     try:
-        store = await asyncio.to_thread(store_manager.get_store, sc)
+        store_cm = store_manager.acquire_store(sc)
+        store = await asyncio.to_thread(store_cm.__enter__)
     except StorageNotConfiguredError as e:
         raise HTTPException(status_code=401, detail=str(e))
+    except AttributeError:
+        try:
+            store = await asyncio.to_thread(store_manager.get_store, sc)
+            store_cm = None
+        except StorageNotConfiguredError as e:
+            raise HTTPException(status_code=401, detail=str(e))
 
     def _verify_student():
         with bind_tenant_store(store):
@@ -3132,9 +3938,18 @@ async def get_current_student(request: Request):
                 "_jti": payload.get("jti", ""),
             }
 
-    st_obj = await asyncio.to_thread(_verify_student)
-    with bind_tenant_store(store):
-        yield st_obj
+    try:
+        st_obj = await asyncio.to_thread(_verify_student)
+    except Exception:
+        if store_cm is not None:
+            store_cm.__exit__(None, None, None)
+        raise
+    try:
+        with bind_tenant_store(store):
+            yield st_obj
+    finally:
+        if store_cm is not None:
+            store_cm.__exit__(None, None, None)
 
 
 @app.post("/api/student/auth/login")
@@ -3146,7 +3961,8 @@ async def student_login(request: Request):
     pw = str(body.get("password", ""))
     if not is_valid_school_code(sc) or not uid or not pw:
         raise HTTPException(status_code=400, detail="School Code, Student ID, and password are required.")
-    _check_rate_limit(f"st_login_acct:{sc}:{uid}", max_hits=10, window_sec=60)
+    _check_rate_limit(f"st_login_ip_acct:{ip}:{sc}:{uid}", max_hits=10, window_sec=60)
+    _check_rate_limit(f"st_login_acct:{sc}:{uid}", max_hits=30, window_sec=60)
     pub = await asyncio.to_thread(tenant_registry.get_school_public, sc)
     if not pub or not pub["is_active"]:
         raise HTTPException(status_code=401, detail="Invalid School Code, Student ID, or password.")
@@ -3200,6 +4016,7 @@ async def student_change_own_password(request: Request, student: dict = Depends(
         raise HTTPException(status_code=400, detail="Current password and new password are required.")
     if len(new_pw) < 6 or len(new_pw) > 64:
         raise HTTPException(status_code=400, detail="New password must be 6–64 characters.")
+    _validate_pw_bytes(new_pw, "New password", min_len=6)
     if new_pw == cur_pw:
         raise HTTPException(status_code=400, detail="New password must be different from current password.")
     _check_rate_limit(f"st_chpw:{student['school_code']}:{student['id']}", max_hits=6, window_sec=60)
@@ -3585,6 +4402,12 @@ async def api_create_lecture(request: Request, user: dict = Depends(require_non_
             cid = int(raw_cid)
         except Exception:
             raise HTTPException(status_code=400, detail="Select a valid Class & Section.")
+        if not user.get("is_admin"):
+            user_subs = {_canonical_subject(s).lower() for s in user.get("subjects", [])}
+            subj_ok = bool(subject) and _canonical_subject(subject).lower() in user_subs
+            ct_ok = cid in set(user.get("ct_class_ids", []))
+            if not subj_ok and not ct_ok:
+                raise HTTPException(status_code=403, detail="You can only post lectures for your own subjects or assigned Class Teacher section.")
 
     ts = now_ist_str()
 
@@ -3662,6 +4485,12 @@ async def api_update_lecture(lecture_id: int, request: Request, user: dict = Dep
                     raise HTTPException(status_code=400, detail="Select a valid Class & Section.")
                 if not conn.execute("SELECT 1 FROM classes WHERE id=? AND is_active=1", (new_cid,)).fetchone():
                     raise HTTPException(status_code=404, detail="Selected class/section not found or inactive.")
+                if not user.get("is_admin"):
+                    user_subs = {_canonical_subject(s).lower() for s in user.get("subjects", [])}
+                    subj_ok = bool(new_subj) and _canonical_subject(new_subj).lower() in user_subs
+                    ct_ok = new_cid in set(user.get("ct_class_ids", []))
+                    if not subj_ok and not ct_ok:
+                        raise HTTPException(status_code=403, detail="You can only assign lectures to your own subjects or assigned Class Teacher section.")
             ts = now_ist_str()
             conn.execute(
                 """UPDATE lectures SET class_id=?, scope=?, subject=?, title=?, description=?,

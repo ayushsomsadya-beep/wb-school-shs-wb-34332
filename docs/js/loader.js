@@ -198,7 +198,9 @@
     function draw() {
       if (!gl) return;
       var dpr = Math.min(w.devicePixelRatio || 1, 2);
-      var px = Math.round((cv.clientWidth || 220) * dpr);
+      var cw = cv.clientWidth, ch = cv.clientHeight;
+      var base = (cw > 0 && ch > 0) ? Math.min(cw, ch) : (cw || ch || 220);
+      var px = Math.round(base * dpr);
       if (cv.width !== px || cv.height !== px) { cv.width = px; cv.height = px; }
       api.gap = helix(reduced() ? 0 : api.phase, api.force, api.view, cols, buf);
       gl.viewport(0, 0, px, px);
@@ -208,36 +210,83 @@
       gl.bufferData(gl.ARRAY_BUFFER, buf, gl.DYNAMIC_DRAW);
       gl.drawArrays(gl.TRIANGLES, 0, HV);
     }
+    var destroyed = false;
     function tick(now) {
-      if (!running) return;
+      if (!running || destroyed) return;
       var dt = last ? Math.min((now - last) / 1000, 0.05) : 0;
       last = now;
       var still = reduced();
-      var f = clamp(api.force + (api.finishing ? dt / 0.5 : -dt / 0.3));
+      var f = clamp(api.force + (api.finishing ? dt / 0.25 : -dt / 0.25));
       if (f !== api.force) { api.force = f; dirty = true; }
       if (!still && !api.paused && !api.finishing) { api.phase = (api.phase + dt * api.speed / PERIOD) % 1; dirty = true; }
       host.style.opacity = still && !api.paused ? String(0.78 + 0.22 * Math.cos(now / 700)) : '1';
       if (dirty) { dirty = false; draw(); if (api.onFrame) api.onFrame(api); }
       raf = w.requestAnimationFrame(tick);
     }
-    api.start = function () { if (running) return; running = true; last = 0; dirty = true; raf = w.requestAnimationFrame(tick); };
-    api.stop = function () { running = false; w.cancelAnimationFrame(raf); };
+    function showFallback() {
+      cv.style.display = 'none';
+      fb.style.display = 'block';
+      fb.innerHTML = svgFallback(T || theme());
+    }
+    function onContextLost(e) {
+      e.preventDefault();
+      gl = null;
+      if (!destroyed) showFallback();
+    }
+    function onContextRestored() {
+      if (destroyed) return;
+      try {
+        initGL();
+        cv.style.display = 'block';
+        fb.style.display = 'none';
+        fb.innerHTML = '';
+        dirty = true;
+      } catch (e) {
+        gl = null;
+        showFallback();
+      }
+    }
+    api.start = function () { if (running || destroyed) return; running = true; last = 0; dirty = true; raf = w.requestAnimationFrame(tick); };
+    api.stop = function () { running = false; if (raf) { w.cancelAnimationFrame(raf); raf = 0; } };
     api.redraw = function () { dirty = true; };
     api.refresh = refresh;
     api.hasGL = function () { return !!gl; };
-    cv.addEventListener('webglcontextlost', function (e) { e.preventDefault(); }, false);
-    cv.addEventListener('webglcontextrestored', function () { initGL(); dirty = true; }, false);
+    api.destroy = function () {
+      if (destroyed) return;
+      destroyed = true;
+      api.stop();
+      w.removeEventListener('resize', api.redraw, false);
+      cv.removeEventListener('webglcontextlost', onContextLost, false);
+      cv.removeEventListener('webglcontextrestored', onContextRestored, false);
+      if (gl) {
+        try {
+          var loseExt = gl.getExtension('WEBGL_lose_context');
+          if (loseExt && loseExt.loseContext) loseExt.loseContext();
+        } catch (e) {}
+        gl = null;
+      }
+      if (host) host.innerHTML = '';
+    };
+    cv.addEventListener('webglcontextlost', onContextLost, false);
+    cv.addEventListener('webglcontextrestored', onContextRestored, false);
     w.addEventListener('resize', api.redraw, false);
     refresh();
-    try { initGL(); } catch (e) { gl = null; cv.style.display = 'none'; fb.style.display = 'block'; fb.innerHTML = svgFallback(T); }
+    try { initGL(); } catch (e) { gl = null; showFallback(); }
     return api;
   }
 
   /* ---------- BLOCKING SOFT-BLUR OVERLAY (3D animation ONLY, zero text!) ---------- */
-  var DELAY = 180, root, box, view, count = 0, timer = 0, offTimer = 0, visible = false, prevFocus = null, endTimer = 0;
+  var DELAY = 180, WATCHDOG_MS = 35000, root, box, view, count = 0, timer = 0, offTimer = 0, visible = false, prevFocus = null, endTimer = 0, watchdogTimer = 0;
 
   function swallow(e) {
-    if (!visible) return;
+    if (!visible || !count) return;
+    if (e.type === 'keydown') {
+      var k = e.key || '';
+      var kl = k.toLowerCase();
+      if (k === 'F5' || ((e.ctrlKey || e.metaKey) && kl === 'r') || (e.altKey && k === 'Tab')) {
+        return;
+      }
+    }
     e.preventDefault(); e.stopPropagation();
   }
   function ensure() {
@@ -258,7 +307,7 @@
     var ev = ['click', 'mousedown', 'touchstart', 'touchmove', 'wheel'], i;
     for (i = 0; i < ev.length; i++) root.addEventListener(ev[i], swallow, { capture: true, passive: false });
     d.addEventListener('keydown', swallow, true);
-    d.addEventListener('focus', function (e) { if (visible && e.target !== root && e.target !== w) root.focus(); }, true);
+    d.addEventListener('focus', function (e) { if (visible && count > 0 && e.target !== root && e.target !== w) root.focus(); }, true);
     w.addEventListener('resize', function () { if (visible && root) size(); }, false);
   }
   function size() {
@@ -267,15 +316,16 @@
   }
   function reveal() {
     timer = 0;
+    if (!count) return;
     ensure(); size();
-    clearTimeout(offTimer);
+    clearTimeout(offTimer); offTimer = 0;
     var T = view.refresh();
     root.style.backgroundColor = T.backdrop;
     root.style.display = 'flex';
     root.style.pointerEvents = 'auto';
     view.phase = 0.04; view.force = 0; view.finishing = false;   /* weaving starts almost at once */
     visible = true;
-    prevFocus = d.activeElement;
+    prevFocus = (d.activeElement && d.activeElement !== root) ? d.activeElement : null;
     root.focus();
     view.start();
     void root.offsetWidth;
@@ -283,15 +333,34 @@
   }
   function conceal() {
     visible = false;
-    root.style.opacity = '0';
-    root.style.pointerEvents = 'none';
-    if (prevFocus && d.contains(prevFocus) && prevFocus.focus) prevFocus.focus();
-    offTimer = setTimeout(function () { root.style.display = 'none'; view.stop(); }, 180);
+    clearTimeout(offTimer); offTimer = 0;
+    if (root) {
+      root.style.opacity = '0';
+      root.style.pointerEvents = 'none';
+    }
+    var restore = (prevFocus && prevFocus !== root && d.contains(prevFocus) && prevFocus.focus)
+      ? prevFocus
+      : (d.getElementById('app-main') || d.getElementById('st-main'));
+    prevFocus = null;
+    if (restore && restore.focus) { try { restore.focus(); } catch (e) {} }
+    offTimer = setTimeout(function () {
+      offTimer = 0;
+      if (!visible && root) { root.style.display = 'none'; if (view) view.stop(); }
+    }, 160);
+  }
+
+  function clearWatchdog() {
+    if (watchdogTimer) { clearTimeout(watchdogTimer); watchdogTimer = 0; }
   }
 
   w.WBLoader = {
     show: function (message) {
       count++;
+      clearWatchdog();
+      watchdogTimer = setTimeout(function () {
+        watchdogTimer = 0;
+        w.WBLoader.hide(true);
+      }, WATCHDOG_MS);
       var apply = function () {
         if (!root) return;
         root.setAttribute('aria-label', message || 'Loading');
@@ -304,12 +373,14 @@
     hide: function (force) {
       count = force ? 0 : Math.max(0, count - 1);
       if (count) return;
+      clearWatchdog();
       if (timer) { clearTimeout(timer); timer = 0; }
       if (!visible) return;
+      if (root) root.style.pointerEvents = 'none';
       if (endTimer) { if (!force) return; clearTimeout(endTimer); endTimer = 0; }
-      if (!force && outro && !reduced() && view.hasGL()) {
+      if (!force && outro && !reduced() && view && view.hasGL()) {
         view.finishing = true;                                   /* complete the logo, then leave */
-        endTimer = setTimeout(function () { endTimer = 0; conceal(); }, 700);
+        endTimer = setTimeout(function () { endTimer = 0; conceal(); }, 280);
       } else conceal();
     },
     setTheme: function (t) {

@@ -6,7 +6,9 @@ eliminating concurrent SQLite races and redundant double Drive uploads!
 
 import contextlib
 import json
+import logging
 import os
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -14,11 +16,24 @@ from typing import Any, Dict, Optional
 from drive_store import get_active_store, safe_session_label
 from tenant_registry import now_ist_str
 
+_log = logging.getLogger("wb_school.db")
+SCHEMA_VERSION = 4
+_SENSITIVE_AUDIT_KEY_RE = re.compile(r"(password|secret|token|hash|enc|nonce)", re.IGNORECASE)
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    try:
+        return float(raw) if raw else default
+    except (TypeError, ValueError):
+        return default
+
+
 DEFAULT_SCHOOL_NAME = os.getenv("DEFAULT_SCHOOL_NAME", "WB School")
 DEFAULT_SCHOOL_ADDRESS = os.getenv("DEFAULT_SCHOOL_ADDRESS", "West Bengal")
 DEFAULT_DISE_CODE = os.getenv("DEFAULT_DISE_CODE", "")
-MDM_RATE_PRIMARY = float(os.getenv("MDM_RATE_PRIMARY", "6.19"))
-MDM_RATE_UPPER_PRIMARY = float(os.getenv("MDM_RATE_UPPER_PRIMARY", "9.29"))
+MDM_RATE_PRIMARY = _env_float("MDM_RATE_PRIMARY", 6.19)
+MDM_RATE_UPPER_PRIMARY = _env_float("MDM_RATE_UPPER_PRIMARY", 9.29)
 
 DEFAULT_POSTS = [
     ("Admin", "Supreme System & School Administrator (non-teaching)", 1, 1, 0),
@@ -137,7 +152,7 @@ CREATE TABLE IF NOT EXISTS students (
     student_pw_nonce TEXT DEFAULT '',
     student_sv INTEGER NOT NULL DEFAULT 1,
     student_last_login_at TEXT DEFAULT '',
-    promotion_decision TEXT NOT NULL DEFAULT 'Pending',
+    promotion_decision TEXT NOT NULL DEFAULT 'Pending' CHECK (promotion_decision IN ('Pending', 'Promote', 'Retain', 'Passed Out')),
     is_active INTEGER NOT NULL DEFAULT 1,
     UNIQUE(class_id, roll_no)
 );
@@ -292,17 +307,35 @@ CREATE TABLE IF NOT EXISTS lectures (
     author_post TEXT NOT NULL,
     created_at_ist TEXT NOT NULL,
     updated_at_ist TEXT NOT NULL,
-    is_active INTEGER NOT NULL DEFAULT 1
+    is_active INTEGER NOT NULL DEFAULT 1,
+    CHECK ((scope = 'all' AND class_id IS NULL) OR (scope = 'class' AND class_id IS NOT NULL))
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action);
+CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_logs(actor_user_id);
 CREATE INDEX IF NOT EXISTS idx_routines_teacher_day ON routines(teacher_id, day_of_week, period_no);
 CREATE INDEX IF NOT EXISTS idx_attendance_date_student ON attendance(date, student_id);
+CREATE INDEX IF NOT EXISTS idx_attendance_student_date ON attendance(student_id, date);
+CREATE INDEX IF NOT EXISTS idx_teacher_attendance_teacher_date ON teacher_attendance(teacher_id, date);
+CREATE INDEX IF NOT EXISTS idx_marks_student ON marks(student_id);
+CREATE INDEX IF NOT EXISTS idx_classes_teacher ON classes(class_teacher_id);
+CREATE INDEX IF NOT EXISTS idx_users_teacher ON users(teacher_id);
+CREATE INDEX IF NOT EXISTS idx_users_post ON users(post_id);
+CREATE INDEX IF NOT EXISTS idx_students_class_active ON students(class_id, is_active);
+CREATE INDEX IF NOT EXISTS idx_students_promo ON students(promotion_decision);
+CREATE INDEX IF NOT EXISTS idx_exams_class ON exams(class_id);
+CREATE INDEX IF NOT EXISTS idx_invigilation_teacher ON invigilation(teacher_id);
 CREATE INDEX IF NOT EXISTS idx_remarks_student ON student_remarks(student_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_diary_class_date ON diary_entries(class_id, entry_date DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_lectures_class_id ON lectures(class_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_lectures_scope_active ON lectures(scope, is_active, id DESC);
 CREATE INDEX IF NOT EXISTS idx_chats_pair ON student_teacher_chats(student_id, teacher_id, id);
+CREATE INDEX IF NOT EXISTS idx_chats_teacher_id ON student_teacher_chats(teacher_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_mdm_photos_date ON mdm_photos(date DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_pdf_records_class ON pdf_records(class_id);
+CREATE INDEX IF NOT EXISTS idx_pdf_records_student ON pdf_records(student_id);
+CREATE INDEX IF NOT EXISTS idx_ai_pending_user_status ON ai_pending_actions(user_id, status);
 """
 
 
@@ -321,20 +354,11 @@ def ensure_db_ready(session_label: Optional[str] = None) -> Path:
         else:
             conn = sqlite3.connect(str(db_path), timeout=30.0)
             try:
-                has_tbl = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mdm_photos'"
-                ).fetchone()
-                has_lectures = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lectures'"
-                ).fetchone()
-                has_settings = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='school_settings'"
-                ).fetchone()
-                s_cols = {r[1] for r in conn.execute("PRAGMA table_info(students)").fetchall()} if has_settings else set()
-                p_cols = {r[1] for r in conn.execute("PRAGMA table_info(posts)").fetchall()} if has_settings else set()
+                uv_row = conn.execute("PRAGMA user_version").fetchone()
+                user_version = int(uv_row[0]) if uv_row else 0
             finally:
                 conn.close()
-            if not has_tbl or not has_lectures or not has_settings or "student_uid" not in s_cols or "is_inspector" not in p_cols:
+            if user_version < SCHEMA_VERSION:
                 init_db(target_db_path=db_path, session_label=lbl, sync_to_drive=True)
         return db_path
 
@@ -352,7 +376,8 @@ def get_conn(db_path: Optional[Path] = None, auto_sync: bool = True):
         conn = sqlite3.connect(str(target), timeout=30.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute("PRAGMA journal_mode = WAL;")
+        if is_active_db and not auto_sync:
+            conn.execute("PRAGMA query_only = ON;")
         changes_before = conn.total_changes
         had_write = False
         try:
@@ -370,7 +395,7 @@ def get_conn(db_path: Optional[Path] = None, auto_sync: bool = True):
 
 @contextlib.contextmanager
 def get_readonly_conn(db_path: Path):
-    uri = f"file:{str(db_path)}?mode=ro"
+    uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=15.0)
     conn.row_factory = sqlite3.Row
     try:
@@ -388,8 +413,9 @@ def init_db(target_db_path: Optional[Path] = None, session_label: Optional[str] 
         conn = sqlite3.connect(str(target), timeout=30.0)
         conn.row_factory = sqlite3.Row
         try:
+            conn.execute("PRAGMA journal_mode = WAL;")
             conn.executescript(SCHEMA_SQL)
-            # Safe idempotent column migrations for existing school DBs (v2 -> v3!)
+            # Safe idempotent column migrations for existing school DBs (v2 -> v3/v4!)
             p_cols = {r[1] for r in conn.execute("PRAGMA table_info(posts)").fetchall()}
             if "is_inspector" not in p_cols:
                 conn.execute("ALTER TABLE posts ADD COLUMN is_inspector INTEGER NOT NULL DEFAULT 0")
@@ -406,6 +432,13 @@ def init_db(target_db_path: Optional[Path] = None, session_label: Optional[str] 
                 if cname not in s_cols:
                     conn.execute(col_sql)
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_students_uid ON students(student_uid) WHERE student_uid IS NOT NULL")
+            dup_user = conn.execute(
+                "SELECT 1 FROM users GROUP BY LOWER(username) HAVING COUNT(*) > 1 LIMIT 1"
+            ).fetchone()
+            if not dup_user:
+                conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users(LOWER(username))")
+            else:
+                _log.warning("Skipping UNIQUE index on LOWER(username): case-colliding usernames exist.")
             for pname, pdesc, is_head, is_super, is_insp in DEFAULT_POSTS:
                 conn.execute(
                     """INSERT OR IGNORE INTO posts (name, description, is_head_role, is_super_admin, is_inspector, is_default, is_active)
@@ -420,13 +453,39 @@ def init_db(target_db_path: Optional[Path] = None, session_label: Optional[str] 
                    VALUES (1, ?, 0, 1, ?)""",
                 (lbl, now_ist_str()),
             )
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
         finally:
             conn.close()
         if sync_to_drive and target_db_path is None:
             store.checkpoint_and_sync_db(target, label=lbl)
-        elif sync_to_drive and target_db_path is not None and target == store._tmp_db_path:
-            store.checkpoint_and_sync_db(target, label=lbl)
+        elif sync_to_drive and target_db_path is not None:
+            try:
+                same_tmp = target.resolve() == store._tmp_db_path.resolve()
+            except Exception:
+                same_tmp = target == store._tmp_db_path
+            if same_tmp:
+                store.checkpoint_and_sync_db(target, label=lbl)
+
+
+def _redact_audit_value(val: Any, depth: int = 0) -> Any:
+    if depth > 6:
+        return "[depth_limit]"
+    if isinstance(val, dict):
+        return {
+            k: "[REDACTED]" if _SENSITIVE_AUDIT_KEY_RE.search(str(k)) else _redact_audit_value(v, depth + 1)
+            for k, v in val.items()
+        }
+    if isinstance(val, (list, tuple)):
+        return [_redact_audit_value(x, depth + 1) for x in val]
+    return val
+
+
+def _safe_audit_json(obj: Optional[Dict[str, Any]], max_len: int = 1800) -> str:
+    s = json.dumps(_redact_audit_value(obj or {}), ensure_ascii=False, default=str)
+    if len(s) <= max_len:
+        return s
+    return json.dumps({"truncated": True, "preview": s[:1500]}, ensure_ascii=False)
 
 
 def _insert_audit_row(
@@ -451,9 +510,9 @@ def _insert_audit_row(
             actor.get("post_name", "SYSTEM") if actor else "SYSTEM",
             action,
             str(target)[:160],
-            json.dumps(before or {}, ensure_ascii=False, default=str)[:1800],
-            json.dumps(after or {}, ensure_ascii=False, default=str)[:1800],
-            json.dumps(details or {}, ensure_ascii=False, default=str)[:1800],
+            _safe_audit_json(before),
+            _safe_audit_json(after),
+            _safe_audit_json(details),
             str(ip_hint)[:64],
             str(device_hint)[:160],
         ),

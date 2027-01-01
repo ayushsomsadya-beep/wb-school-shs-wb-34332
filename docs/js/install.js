@@ -58,9 +58,16 @@
     });
   }
 
+  let activeIosClose = null;
+  let activeIosPrevFocus = null;
+
   function showIosInstallGuide() {
+    const savedPrevFocus = activeIosClose ? activeIosPrevFocus : document.activeElement;
+    if (activeIosClose) activeIosClose(false);
     const existing = document.getElementById('wb-ios-install-backdrop');
     if (existing) existing.remove();
+    activeIosPrevFocus = savedPrevFocus;
+
     const wrap = document.createElement('div');
     wrap.id = 'wb-ios-install-backdrop';
     wrap.className = 'theme-backdrop';
@@ -80,16 +87,47 @@
         </ol>
         <button type="button" class="btn btn--sm btn--soil" id="wb-ios-done" style="align-self:flex-end;">Got it</button>
       </div>`;
-    const close = () => {
+    const dialog = wrap.querySelector('.theme-dialog');
+    const close = (restoreFocus = true) => {
       document.removeEventListener('keydown', onKey);
       wrap.remove();
+      const prev = activeIosPrevFocus;
+      activeIosClose = null;
+      if (restoreFocus) {
+        activeIosPrevFocus = null;
+        if (prev && document.contains(prev) && typeof prev.focus === 'function') {
+          try { prev.focus(); } catch (_) {}
+        }
+      }
     };
-    const onKey = (ev) => { if (ev.key === 'Escape') close(); };
+    const onKey = (ev) => {
+      if (ev.key === 'Escape') { close(true); return; }
+      if (ev.key === 'Tab' && dialog) {
+        const focusable = Array.from(dialog.querySelectorAll(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )).filter((el) => el.offsetParent !== null);
+        if (!focusable.length) { ev.preventDefault(); return; }
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (ev.shiftKey) {
+          if (document.activeElement === first || !dialog.contains(document.activeElement)) {
+            ev.preventDefault();
+            last.focus();
+          }
+        } else if (document.activeElement === last || !dialog.contains(document.activeElement)) {
+          ev.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    activeIosClose = close;
     document.addEventListener('keydown', onKey);
-    wrap.addEventListener('click', (ev) => { if (ev.target === wrap) close(); });
-    wrap.querySelector('#wb-ios-close').onclick = close;
-    wrap.querySelector('#wb-ios-done').onclick = close;
+    wrap.addEventListener('click', (ev) => { if (ev.target === wrap) close(true); });
+    wrap.querySelector('#wb-ios-close').onclick = () => close(true);
+    wrap.querySelector('#wb-ios-done').onclick = () => close(true);
     document.body.appendChild(wrap);
+    const doneBtn = wrap.querySelector('#wb-ios-done');
+    if (doneBtn && typeof doneBtn.focus === 'function') doneBtn.focus();
   }
 
   async function triggerInstall() {

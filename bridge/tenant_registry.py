@@ -11,6 +11,7 @@ each school's own Google Drive. Plaintext Google refresh tokens are NEVER stored
 """
 
 import base64
+import binascii
 import datetime
 import hashlib
 import logging
@@ -22,9 +23,13 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 import httpx
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 _log = logging.getLogger("wb_school.registry")
 
@@ -36,6 +41,34 @@ LOCAL_DEV_STORAGE_DIR = os.getenv("LOCAL_DEV_STORAGE_DIR", "").strip()
 SCHOOL_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9\-]{2,23}$")
 IST_TZ = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 INCOMPLETE_RESERVATION_TTL_SEC = 900  # 15 minutes (Q41 = A)
+_REFRESH_TOKEN_HKDF_INFO = b"wb-drive-refresh-token"
+_V2_TOKEN_PREFIX = "v2:"
+
+
+def _is_production() -> bool:
+    return (
+        os.getenv("RENDER", "").strip().lower() == "true"
+        or os.getenv("WB_ENV", "").strip().lower() == "production"
+    )
+
+
+def _refresh_token_aad(school_code: str) -> bytes:
+    return f"school:{school_code}".encode("utf-8")
+
+
+def _is_read_only_sql(sql: str) -> bool:
+    s = str(sql or "").lstrip()
+    while s.startswith("--") or s.startswith("/*"):
+        if s.startswith("--"):
+            nl = s.find("\n")
+            s = "" if nl == -1 else s[nl + 1:].lstrip()
+        else:
+            end = s.find("*/")
+            s = "" if end == -1 else s[end + 2:].lstrip()
+    if not s or ";" in s.rstrip(";"):
+        return False
+    first = s.split(None, 1)[0].upper()
+    return first in ("SELECT", "PRAGMA")
 
 
 def now_ist() -> datetime.datetime:
@@ -51,7 +84,8 @@ def _parse_ist_age_sec(ts_str: str) -> float:
         dt = datetime.datetime.strptime(str(ts_str or "").strip(), "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST_TZ)
         return max(0.0, (now_ist() - dt).total_seconds())
     except Exception:
-        return float(INCOMPLETE_RESERVATION_TTL_SEC + 1)
+        # Fail closed on malformed/missing timestamps so reservations are not prematurely stolen.
+        return 0.0
 
 
 def normalize_school_code(code: str) -> str:
@@ -67,24 +101,38 @@ class RegistryNotConfiguredError(RuntimeError):
 
 
 def _derive_aes_key(raw_secret: str) -> bytes:
-    """Derive a deterministic 256-bit AES key from TENANT_MASTER_KEY."""
+    """Derive a deterministic 256-bit AES key from TENANT_MASTER_KEY (legacy/student compatibility)."""
     return hashlib.sha256(raw_secret.encode("utf-8")).digest()
 
 
-def _encrypt_token(plaintext: str, key: bytes) -> tuple:
+def _derive_hkdf_key(raw_secret: str, info: bytes) -> bytes:
+    """Derive a domain-separated 256-bit AES key using HKDF-SHA256."""
+    hkdf = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=None,
+        info=info,
+    )
+    return hkdf.derive(raw_secret.encode("utf-8"))
+
+
+def _encrypt_token(plaintext: str, key: bytes, aad: Optional[bytes] = None) -> tuple:
     nonce = secrets.token_bytes(12)
-    ct = AESGCM(key).encrypt(nonce, plaintext.encode("utf-8"), None)
+    ct = AESGCM(key).encrypt(nonce, plaintext.encode("utf-8"), aad)
     return (
         base64.b64encode(ct).decode("ascii"),
         base64.b64encode(nonce).decode("ascii"),
     )
 
 
-def _decrypt_token(ct_b64: str, nonce_b64: str, key: bytes) -> str:
-    ct = base64.b64decode(ct_b64.encode("ascii"))
-    nonce = base64.b64decode(nonce_b64.encode("ascii"))
-    pt = AESGCM(key).decrypt(nonce, ct, None)
-    return pt.decode("utf-8")
+def _decrypt_token(ct_b64: str, nonce_b64: str, key: bytes, aad: Optional[bytes] = None) -> str:
+    try:
+        ct = base64.b64decode(ct_b64.encode("ascii"), validate=True)
+        nonce = base64.b64decode(nonce_b64.encode("ascii"), validate=True)
+        pt = AESGCM(key).decrypt(nonce, ct, aad)
+        return pt.decode("utf-8")
+    except (InvalidTag, ValueError, binascii.Error, UnicodeDecodeError) as exc:
+        raise ValueError("Failed to decrypt stored credential.") from exc
 
 
 def _turso_http_url(raw_url: str) -> str:
@@ -98,6 +146,13 @@ def _turso_http_url(raw_url: str) -> str:
         url = "http://" + url[len("ws://"):]
     elif not low.startswith("https://") and not low.startswith("http://"):
         url = "https://" + url
+    parsed = urlparse(url)
+    if parsed.scheme == "http":
+        host = (parsed.hostname or "").lower()
+        if host not in ("localhost", "127.0.0.1", "::1"):
+            raise ValueError("Plaintext http:// Turso URLs are rejected outside localhost.")
+    elif parsed.scheme != "https":
+        raise ValueError("Turso URL must use https:// or libsql://.")
     return f"{url}/v2/pipeline"
 
 
@@ -131,6 +186,8 @@ class TenantRegistry:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._client_lock = threading.Lock()
+        self._local_db_lock = threading.Lock()
+        self._local_wal_path: str = ""
         self._initialized = False
         self._http_client: Optional[httpx.Client] = None
 
@@ -150,7 +207,7 @@ class TenantRegistry:
     @property
     def local_dev_mode(self) -> bool:
         dev_dir = os.getenv("LOCAL_DEV_STORAGE_DIR", "").strip() or LOCAL_DEV_STORAGE_DIR
-        return (not self.turso_configured) and bool(dev_dir)
+        return (not self.turso_configured) and (not _is_production()) and bool(dev_dir)
 
     @property
     def is_configured(self) -> bool:
@@ -171,13 +228,46 @@ class TenantRegistry:
                 "TURSO_AUTH_TOKEN, and TENANT_MASTER_KEY (min 16 chars) in Render Environment Variables."
             )
 
-    def _aes_key(self) -> bytes:
+    def _raw_crypto_secret(self) -> str:
         raw = self._master_key_raw()
         if len(raw) < 16:
-            if self.local_dev_mode:
-                return _derive_aes_key("local-dev-only-test-key-0123456789")
+            if self.local_dev_mode and not _is_production():
+                return "local-dev-only-test-key-0123456789"
             raise RegistryNotConfiguredError("TENANT_MASTER_KEY must be at least 16 characters.")
-        return _derive_aes_key(raw)
+        return raw
+
+    def _aes_key(self) -> bytes:
+        return _derive_aes_key(self._raw_crypto_secret())
+
+    def _hkdf_key(self, info: bytes) -> bytes:
+        return _derive_hkdf_key(self._raw_crypto_secret(), info)
+
+    def _encrypt_refresh_token(self, school_code: str, refresh_token: str) -> tuple:
+        ct_raw, nonce_b64 = _encrypt_token(
+            refresh_token.strip(),
+            self._hkdf_key(_REFRESH_TOKEN_HKDF_INFO),
+            aad=_refresh_token_aad(school_code),
+        )
+        return (f"{_V2_TOKEN_PREFIX}{ct_raw}", nonce_b64)
+
+    def _decrypt_refresh_token(self, school_code: str, stored_ct: str, nonce_b64: str) -> Optional[str]:
+        ct_str = str(stored_ct or "")
+        n_str = str(nonce_b64 or "")
+        if not ct_str or not n_str:
+            return None
+        try:
+            if ct_str.startswith(_V2_TOKEN_PREFIX):
+                return _decrypt_token(
+                    ct_str[len(_V2_TOKEN_PREFIX):],
+                    n_str,
+                    self._hkdf_key(_REFRESH_TOKEN_HKDF_INFO),
+                    aad=_refresh_token_aad(school_code),
+                )
+            # Legacy unprefixed ciphertext (pre-v2 Turso rows)
+            return _decrypt_token(ct_str, n_str, self._aes_key(), aad=None)
+        except (InvalidTag, ValueError, binascii.Error):
+            _log.error("Failed to decrypt stored refresh token for school '%s'.", school_code)
+            return None
 
     def _local_db_path(self) -> Path:
         dev_dir = os.getenv("LOCAL_DEV_STORAGE_DIR", "").strip() or LOCAL_DEV_STORAGE_DIR
@@ -218,18 +308,26 @@ class TenantRegistry:
     def _execute_sql(self, sql: str, params: tuple = ()) -> List[Dict[str, Any]]:
         self._require_configured()
         if self.local_dev_mode:
-            conn = sqlite3.connect(str(self._local_db_path()), timeout=20.0)
-            conn.row_factory = sqlite3.Row
-            try:
-                cur = conn.execute(sql, params)
-                rows = [dict(r) for r in cur.fetchall()] if cur.description else []
-                conn.commit()
-                return rows
-            finally:
-                conn.close()
+            db_path = self._local_db_path()
+            db_key = str(db_path.resolve())
+            with self._local_db_lock:
+                conn = sqlite3.connect(str(db_path), timeout=20.0)
+                conn.row_factory = sqlite3.Row
+                try:
+                    if self._local_wal_path != db_key:
+                        conn.execute("PRAGMA journal_mode = WAL;")
+                        self._local_wal_path = db_key
+                    cur = conn.execute(sql, params)
+                    rows = [dict(r) for r in cur.fetchall()] if cur.description else []
+                    conn.commit()
+                    return rows
+                finally:
+                    conn.close()
 
         url = _turso_http_url(os.getenv("TURSO_DATABASE_URL", "").strip() or TURSO_DATABASE_URL)
         tok = os.getenv("TURSO_AUTH_TOKEN", "").strip() or TURSO_AUTH_TOKEN
+        is_read_only = _is_read_only_sql(sql)
+        max_attempts = 2 if is_read_only else 1
         payload = {
             "requests": [
                 {
@@ -244,7 +342,7 @@ class TenantRegistry:
         }
         resp = None
         last_exc: Optional[Exception] = None
-        for attempt in range(2):
+        for attempt in range(max_attempts):
             client = self._client()
             try:
                 resp = client.post(
@@ -263,19 +361,29 @@ class TenantRegistry:
             ) as exc:
                 last_exc = exc
                 self._reset_client(client)
-                if attempt == 0:
-                    _log.warning("Turso connection reset (%s); retrying once on fresh connection.", type(exc).__name__)
+                if is_read_only and attempt == 0:
+                    _log.warning("Turso read connection reset (%s); retrying once on fresh connection.", type(exc).__name__)
                     continue
                 raise
         if resp is None:
             raise last_exc or RuntimeError("Turso registry request failed.")
         if resp.status_code != 200:
             raise RuntimeError(f"Turso registry error ({resp.status_code}).")
-        data = resp.json()
-        res0 = (data.get("results") or [{}])[0]
+        try:
+            data = resp.json()
+        except ValueError:
+            raise RuntimeError("Turso registry returned an invalid non-JSON response.")
+        if not isinstance(data, dict):
+            raise RuntimeError("Turso registry returned an unexpected response payload.")
+        results = data.get("results") or []
+        res0 = results[0] if results and isinstance(results[0], dict) else {}
         if res0.get("type") == "error":
-            msg = (res0.get("error") or {}).get("message", "Unknown Turso SQL error")
-            raise RuntimeError(f"Turso SQL error: {msg}")
+            raw_msg = str((res0.get("error") or {}).get("message", "Unknown Turso SQL error"))
+            low_msg = raw_msg.lower()
+            if "unique" in low_msg or "constraint" in low_msg or "primary key" in low_msg:
+                raise sqlite3.IntegrityError("UNIQUE constraint failed.")
+            _log.error("Turso SQL error: %s", raw_msg[:300])
+            raise RuntimeError("Turso registry query failed.")
         inner = (res0.get("response") or {}).get("result") or {}
         cols = [c["name"] for c in inner.get("cols", [])]
         out: List[Dict[str, Any]] = []
@@ -309,6 +417,9 @@ class TenantRegistry:
                     expires_ts INTEGER NOT NULL,
                     used INTEGER NOT NULL DEFAULT 0
                 )"""
+            )
+            self._execute_sql(
+                "CREATE INDEX IF NOT EXISTS idx_oauth_tickets_exp ON oauth_tickets(expires_ts)"
             )
             self._initialized = True
 
@@ -348,7 +459,7 @@ class TenantRegistry:
         )
         if not rows or not rows[0]["is_active"]:
             return None
-        return _decrypt_token(rows[0]["refresh_token_enc"], rows[0]["token_nonce"], self._aes_key())
+        return self._decrypt_refresh_token(sc, rows[0]["refresh_token_enc"], rows[0]["token_nonce"])
 
     def register_school(
         self,
@@ -365,10 +476,13 @@ class TenantRegistry:
         if not refresh_token:
             raise ValueError("Refresh token is required.")
         self.ensure_schema()
-        ct_b64, nonce_b64 = _encrypt_token(refresh_token.strip(), self._aes_key())
-        ts = now_ist_str()
+        ct_b64, nonce_b64 = self._encrypt_refresh_token(sc, refresh_token)
+        now_dt = now_ist()
+        ts = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+        cutoff_ist = (now_dt - datetime.timedelta(seconds=INCOMPLETE_RESERVATION_TTL_SEC)).strftime("%Y-%m-%d %H:%M:%S")
         clean_name = school_name.strip()[:120]
         clean_email = drive_email.strip()[:160]
+        in_email = clean_email.lower()
         try:
             self._execute_sql(
                 """INSERT INTO schools
@@ -378,31 +492,41 @@ class TenantRegistry:
             )
         except Exception as exc:
             msg = str(exc).lower()
-            if "unique" not in msg and "constraint" not in msg and "primary key" not in msg:
+            if not isinstance(exc, sqlite3.IntegrityError) and "unique" not in msg and "constraint" not in msg and "primary key" not in msg:
                 raise
             existing = self.get_school_public(sc)
             if not existing:
                 raise
+            if not existing["is_active"]:
+                raise PermissionError(f"School code '{sc}' is disabled.")
             if existing["setup_completed"]:
                 raise FileExistsError(f"School code '{sc}' is already registered.")
             if not allow_overwrite_incomplete:
                 raise FileExistsError(f"School code '{sc}' is already reserved.")
             ex_email = (existing.get("drive_email") or "").strip().lower()
-            in_email = clean_email.lower()
             age_sec = _parse_ist_age_sec(existing.get("updated_at_ist", ""))
             # Block overwriting an unfinished reservation for 15 min unless same non-empty Google email resumes (Q41=A)
             same_owner = bool(ex_email and in_email and ex_email == in_email)
             if not same_owner and age_sec < INCOMPLETE_RESERVATION_TTL_SEC:
                 raise PermissionError(f"School code '{sc}' is temporarily reserved for another signup (retry in a few minutes).")
+            # Enforce owner + expiry atomically in SQL without blindly resetting is_active=1.
             updated = self._execute_sql(
                 """UPDATE schools
                    SET school_name=?, drive_email=?, refresh_token_enc=?, token_nonce=?,
-                       setup_completed=?, is_active=1, updated_at_ist=?
-                   WHERE school_code=? AND setup_completed=0
+                       setup_completed=?, updated_at_ist=?
+                   WHERE school_code=?
+                     AND setup_completed=0
+                     AND is_active=1
+                     AND ((? != '' AND LOWER(drive_email)=?) OR (length(updated_at_ist)=19 AND updated_at_ist <= ?))
                    RETURNING school_code""",
-                (clean_name, clean_email, ct_b64, nonce_b64, int(bool(setup_completed)), ts, sc),
+                (clean_name, clean_email, ct_b64, nonce_b64, int(bool(setup_completed)), ts, sc, in_email, in_email, cutoff_ist),
             )
             if not updated:
+                recheck = self.get_school_public(sc)
+                if recheck and recheck["is_active"] and not recheck["setup_completed"]:
+                    raise PermissionError(f"School code '{sc}' is temporarily reserved for another signup (retry in a few minutes).")
+                if recheck and not recheck["is_active"]:
+                    raise PermissionError(f"School code '{sc}' is disabled.")
                 raise FileExistsError(f"School code '{sc}' is already registered.")
         return self.get_school_public(sc) or {"school_code": sc}
 
@@ -410,20 +534,29 @@ class TenantRegistry:
         sc = normalize_school_code(school_code)
         if not is_valid_school_code(sc):
             raise ValueError("Invalid school code.")
+        if not refresh_token or not str(refresh_token).strip():
+            raise ValueError("Refresh token is required.")
         self.ensure_schema()
-        ct_b64, nonce_b64 = _encrypt_token(refresh_token.strip(), self._aes_key())
-        self._execute_sql(
+        ct_b64, nonce_b64 = self._encrypt_refresh_token(sc, refresh_token)
+        updated = self._execute_sql(
             """UPDATE schools
-               SET refresh_token_enc=?, token_nonce=?, drive_email=?, updated_at_ist=?
-               WHERE school_code=?""",
+               SET refresh_token_enc=?, token_nonce=?,
+                   drive_email=COALESCE(NULLIF(?, ''), drive_email),
+                   updated_at_ist=?
+               WHERE school_code=? AND is_active=1
+               RETURNING school_code""",
             (ct_b64, nonce_b64, drive_email.strip()[:160], now_ist_str(), sc),
         )
+        if not updated:
+            raise PermissionError(f"School '{sc}' not found or disabled.")
 
     def mark_setup_completed(self, school_code: str, school_name: str) -> None:
         sc = normalize_school_code(school_code)
+        if not is_valid_school_code(sc):
+            raise ValueError("Invalid school code.")
         self.ensure_schema()
         self._execute_sql(
-            "UPDATE schools SET school_name=?, setup_completed=1, updated_at_ist=? WHERE school_code=?",
+            "UPDATE schools SET school_name=?, setup_completed=1, updated_at_ist=? WHERE school_code=? AND is_active=1",
             (school_name.strip()[:120], now_ist_str(), sc),
         )
 
@@ -432,15 +565,18 @@ class TenantRegistry:
     # ------------------------------------------------------------------
     def create_oauth_ticket(self, school_code: str, actor_user_id: int, ttl_sec: int = 60) -> str:
         sc = normalize_school_code(school_code)
+        if not is_valid_school_code(sc):
+            raise ValueError("Invalid school code.")
         self.ensure_schema()
         # Clean expired tickets opportunistically
         now_ts = int(time.time())
+        capped_ttl = max(10, min(600, int(ttl_sec)))
         self._execute_sql("DELETE FROM oauth_tickets WHERE expires_ts < ? OR used = 1", (now_ts - 300,))
         raw_ticket = secrets.token_urlsafe(24)
         thash = hashlib.sha256(raw_ticket.encode("utf-8")).hexdigest()
         self._execute_sql(
             "INSERT INTO oauth_tickets (ticket_hash, school_code, actor_user_id, expires_ts, used) VALUES (?, ?, ?, ?, 0)",
-            (thash, sc, int(actor_user_id), now_ts + max(30, int(ttl_sec))),
+            (thash, sc, int(actor_user_id), now_ts + capped_ttl),
         )
         return raw_ticket
 

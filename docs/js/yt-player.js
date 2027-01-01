@@ -12,7 +12,17 @@
 
   var YT_ID_RE = /^[A-Za-z0-9_-]{11}$/;
   var apiPromise = null;
+  var apiScript = null;
   var activeInstance = null;
+
+  var YT_ERROR_MSG = {
+    2: 'Invalid video ID. Ask your teacher to check the lecture link.',
+    5: 'This video could not play in HTML5 mode here. Tap Retry to reload.',
+    100: 'This lecture video was removed or marked Private.',
+    101: 'The video owner disabled playback inside embedded players.',
+    150: 'The video owner disabled playback inside embedded players.',
+    153: 'Video player configuration was blocked by browser privacy settings. Tap Retry to reload.',
+  };
 
   var ICO_PLAY = '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
   var ICO_PAUSE = '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>';
@@ -31,6 +41,13 @@
     return h > 0 ? h + ':' + mm + ':' + rr : mm + ':' + rr;
   }
 
+  function removeApiScript() {
+    if (apiScript && apiScript.parentNode) {
+      try { apiScript.parentNode.removeChild(apiScript); } catch (_) {}
+    }
+    apiScript = null;
+  }
+
   function loadYouTubeApi() {
     if (w.YT && typeof w.YT.Player === 'function') return Promise.resolve(w.YT);
     if (apiPromise) return apiPromise;
@@ -38,7 +55,7 @@
       var done = false;
       var prev = w.onYouTubeIframeAPIReady;
       var timer = setTimeout(function () {
-        if (!done) { done = true; apiPromise = null; reject(new Error('YouTube API timeout')); }
+        if (!done) { done = true; apiPromise = null; removeApiScript(); reject(new Error('YouTube API timeout')); }
       }, 12000);
       w.onYouTubeIframeAPIReady = function () {
         if (typeof prev === 'function') { try { prev(); } catch (_) {} }
@@ -48,25 +65,20 @@
       sc.src = 'https://www.youtube.com/iframe_api';
       sc.async = true;
       sc.onerror = function () {
-        if (!done) { done = true; clearTimeout(timer); apiPromise = null; reject(new Error('YouTube API blocked')); }
+        if (!done) { done = true; clearTimeout(timer); apiPromise = null; removeApiScript(); reject(new Error('YouTube API blocked')); }
       };
+      apiScript = sc;
       d.head.appendChild(sc);
     });
     return apiPromise;
   }
 
-  function buildEmbedSrc(videoId) {
+  function buildEmbedSrc(videoId, useNativeControls) {
     var origin = '';
     try { if (w.location && /^https?:\/\//i.test(w.location.origin || '')) origin = w.location.origin; } catch (_) {}
-    var qs = [
-      'enablejsapi=1',
-      'controls=0',
-      'rel=0',
-      'iv_load_policy=3',
-      'playsinline=1',
-      'disablekb=1',
-      'fs=0',
-    ];
+    var qs = useNativeControls
+      ? ['rel=0', 'iv_load_policy=3', 'playsinline=1']
+      : ['enablejsapi=1', 'controls=0', 'rel=0', 'iv_load_policy=3', 'playsinline=1', 'disablekb=1', 'fs=0'];
     if (origin) qs.push('origin=' + encodeURIComponent(origin));
     return 'https://www.youtube-nocookie.com/embed/' + encodeURIComponent(videoId) + '?' + qs.join('&');
   }
@@ -80,6 +92,13 @@
     if (inst.fsHandler) {
       d.removeEventListener('fullscreenchange', inst.fsHandler);
       d.removeEventListener('webkitfullscreenchange', inst.fsHandler);
+    }
+    if (inst.escHandler) {
+      d.removeEventListener('keydown', inst.escHandler);
+    }
+    if (inst.cssFs) {
+      inst.cssFs = false;
+      d.body.style.overflow = inst.prevOverflow || '';
     }
     if (inst.player && typeof inst.player.destroy === 'function') {
       try { inst.player.destroy(); } catch (_) {}
@@ -106,13 +125,13 @@
 
     var iframe = d.createElement('iframe');
     iframe.id = iframeId;
-    iframe.src = buildEmbedSrc(vid);
     iframe.title = title;
+    // Set referrerpolicy & sandbox BEFORE assigning src (prevents Error 153 & blocks popups/redirects)
     iframe.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
     iframe.setAttribute('allow', 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen');
     iframe.setAttribute('allowfullscreen', '');
-    // Block popups & top-level navigation out to youtube.com while allowing core playback & fullscreen presentation
     iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-presentation');
+    iframe.src = buildEmbedSrc(vid, false);
     stage.appendChild(iframe);
 
     var endOverlay = d.createElement('div');
@@ -132,9 +151,12 @@
     errOverlay.hidden = true;
     errOverlay.innerHTML =
       '<div class="wbyt-overlay-card">' +
-      '<div class="wbyt-overlay-title">Video unavailable inside player</div>' +
-      '<div class="wbyt-overlay-msg">The video owner may have disabled embedding, or the video is Private/deleted.</div>' +
-      '</div>';
+      '<div class="wbyt-overlay-title" data-wbyt-err-title>Video unavailable inside player</div>' +
+      '<div class="wbyt-overlay-msg" data-wbyt-err-msg>The video owner may have disabled embedding, or the video is Private/deleted.</div>' +
+      '<div class="wbyt-overlay-actions">' +
+      '<button type="button" class="btn btn--sm btn--chartreuse" data-wbyt-retry>' + ICO_REPLAY + '<span>Retry</span></button>' +
+      (onDoubt ? '<button type="button" class="btn btn--sm btn--outline" data-wbyt-err-doubt>Ask Doubt in Chat</button>' : '') +
+      '</div></div>';
     stage.appendChild(errOverlay);
 
     var bar = d.createElement('div');
@@ -169,6 +191,10 @@
     var fsBtn = bar.querySelector('[data-wbyt-fs]');
     var replayBtn = endOverlay.querySelector('[data-wbyt-replay]');
     var doubtBtn = endOverlay.querySelector('[data-wbyt-doubt]');
+    var errTitleEl = errOverlay.querySelector('[data-wbyt-err-title]');
+    var errMsgEl = errOverlay.querySelector('[data-wbyt-err-msg]');
+    var retryBtn = errOverlay.querySelector('[data-wbyt-retry]');
+    var errDoubtBtn = errOverlay.querySelector('[data-wbyt-err-doubt]');
 
     var inst = {
       player: null,
@@ -176,10 +202,28 @@
       playing: false,
       seeking: false,
       destroyed: false,
+      cssFs: false,
+      prevOverflow: '',
       pollTimer: 0,
       fsHandler: null,
+      escHandler: null,
     };
     activeInstance = inst;
+
+    function enterCssFullscreen() {
+      inst.cssFs = true;
+      inst.prevOverflow = d.body.style.overflow;
+      d.body.style.overflow = 'hidden';
+      shell.classList.add('is-fullscreen');
+      fsBtn.setAttribute('aria-label', 'Exit fullscreen');
+    }
+    function exitCssFullscreen() {
+      if (!inst.cssFs) return;
+      inst.cssFs = false;
+      shell.classList.remove('is-fullscreen');
+      fsBtn.setAttribute('aria-label', 'Fullscreen');
+      d.body.style.overflow = inst.prevOverflow || '';
+    }
 
     function syncPlayBtn() {
       playBtn.innerHTML = inst.playing ? ICO_PAUSE : ICO_PLAY;
@@ -267,9 +311,14 @@
       if (fsEl) {
         if (d.exitFullscreen) d.exitFullscreen().catch(function () {});
         else if (d.webkitExitFullscreen) d.webkitExitFullscreen();
+      } else if (inst.cssFs) {
+        exitCssFullscreen();
+      } else if (shell.requestFullscreen) {
+        shell.requestFullscreen().catch(enterCssFullscreen);
+      } else if (shell.webkitRequestFullscreen) {
+        try { shell.webkitRequestFullscreen(); } catch (_) { enterCssFullscreen(); }
       } else {
-        if (shell.requestFullscreen) shell.requestFullscreen().catch(function () {});
-        else if (shell.webkitRequestFullscreen) shell.webkitRequestFullscreen();
+        enterCssFullscreen();
       }
     };
     if (replayBtn) {
@@ -282,13 +331,27 @@
     if (doubtBtn && onDoubt) {
       doubtBtn.onclick = function () { onDoubt(); };
     }
+    if (errDoubtBtn && onDoubt) {
+      errDoubtBtn.onclick = function () { onDoubt(); };
+    }
+    if (retryBtn) {
+      retryBtn.onclick = function () {
+        errOverlay.hidden = true;
+        mount(container, opts);
+      };
+    }
 
     inst.fsHandler = function () {
-      var isFs = !!(d.fullscreenElement || d.webkitFullscreenElement);
+      var isFs = !!(d.fullscreenElement || d.webkitFullscreenElement) || inst.cssFs;
       shell.classList.toggle('is-fullscreen', isFs);
+      fsBtn.setAttribute('aria-label', isFs ? 'Exit fullscreen' : 'Fullscreen');
+    };
+    inst.escHandler = function (ev) {
+      if (ev.key === 'Escape' && inst.cssFs) exitCssFullscreen();
     };
     d.addEventListener('fullscreenchange', inst.fsHandler);
     d.addEventListener('webkitfullscreenchange', inst.fsHandler);
+    d.addEventListener('keydown', inst.escHandler);
 
     loadYouTubeApi().then(function (YT) {
       if (inst.destroyed || !d.contains(iframe)) return;
@@ -319,17 +382,25 @@
             syncPlayBtn();
             syncProgress();
           },
-          onError: function () {
+          onError: function (ev) {
             if (inst.destroyed) return;
             inst.playing = false;
             syncPlayBtn();
+            var code = ev && typeof ev.data === 'number' ? ev.data : 0;
+            if (errTitleEl) errTitleEl.textContent = code ? ('Video unavailable (Error ' + code + ')') : 'Video unavailable inside player';
+            if (errMsgEl) errMsgEl.textContent = YT_ERROR_MSG[code] || 'The video could not be loaded right now. Check your connection and tap Retry.';
             errOverlay.hidden = false;
           },
         },
       });
     }).catch(function () {
-      // Graceful fallback: iframe still plays natively inside sandbox even if IFrame API script is blocked
-      if (!inst.destroyed) bar.hidden = true;
+      // Graceful fallback: rebuild iframe with native controls enabled inside sandbox when IFrame API fails/times out
+      if (!inst.destroyed && d.contains(iframe)) {
+        bar.hidden = true;
+        iframe.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
+        iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-presentation');
+        iframe.src = buildEmbedSrc(vid, true);
+      }
     });
 
     return inst;

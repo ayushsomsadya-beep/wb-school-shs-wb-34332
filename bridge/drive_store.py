@@ -24,7 +24,9 @@ import atexit
 import contextlib
 import contextvars
 import datetime
+import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -44,15 +46,29 @@ from tenant_registry import (
     tenant_registry,
 )
 
+_log = logging.getLogger("wb_school.drive")
+
+
+def _env_int(name: str, default: int, min_val: int) -> int:
+    raw = os.getenv(name, "").strip()
+    try:
+        val = int(raw) if raw else default
+    except (TypeError, ValueError):
+        val = default
+    return max(min_val, val)
+
+
 DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
 DRIVE_UPLOAD_BASE = "https://www.googleapis.com/upload/drive/v3"
 OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 FOLDER_MIME = "application/vnd.google-apps.folder"
+_SQLITE_HEADER = b"SQLite format 3\x00"
+_FORBIDDEN_FILENAME_CHARS = ("/", "\\", "\x00", '"', ";", "\r", "\n")
 
 ROOT_FOLDER_NAME = os.getenv("DRIVE_ROOT_FOLDER_NAME", "WB_School_AI").strip() or "WB_School_AI"
-TEMP_IDLE_TTL_SEC = max(5, int(os.getenv("TEMP_IDLE_TTL_SEC", "30")))
-DB_META_CHECK_TTL_SEC = max(2, int(os.getenv("DB_META_CHECK_TTL_SEC", "15")))
-MAX_CACHED_TENANTS = max(1, int(os.getenv("MAX_CACHED_TENANTS", "4")))
+TEMP_IDLE_TTL_SEC = _env_int("TEMP_IDLE_TTL_SEC", 30, 5)
+DB_META_CHECK_TTL_SEC = _env_int("DB_META_CHECK_TTL_SEC", 15, 2)
+MAX_CACHED_TENANTS = _env_int("MAX_CACHED_TENANTS", 4, 1)
 
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
 GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
@@ -72,6 +88,15 @@ def today_ist_iso() -> str:
 def safe_session_label(lbl: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_\-]", "-", str(lbl or "").strip()).strip("-_")
     return cleaned[:32] or str(now_ist().year)
+
+
+def _validate_filename(filename: str) -> str:
+    raw = str(filename or "")
+    if not raw or raw in (".", "..") or any(ch in raw for ch in _FORBIDDEN_FILENAME_CHARS):
+        raise ValueError("Invalid filename.")
+    if Path(raw).name != raw:
+        raise ValueError("Invalid filename.")
+    return raw
 
 
 def _escape_drive_q(value: str) -> str:
@@ -106,7 +131,10 @@ class DriveStore:
     """Thread-safe per-school Google Drive storage adapter with zero persistent local storage."""
 
     def __init__(self, school_code: str, refresh_token: str = "", linked_email: str = "", local_dev_root: Optional[Path] = None) -> None:
-        self.school_code = normalize_school_code(school_code) or "DEFAULT"
+        sc = normalize_school_code(school_code)
+        if not sc:
+            raise ValueError("Valid school_code is required for DriveStore.")
+        self.school_code = sc
         self._lock = threading.RLock()
         self._db_lock = threading.RLock()
         self._token_lock = threading.Lock()
@@ -130,9 +158,11 @@ class DriveStore:
         self._tmp_db_session: str = ""
         self._tmp_db_file_id: str = ""
         self._tmp_db_remote_mtime: str = ""
+        self._tmp_db_remote_md5: str = ""
         self._tmp_db_last_check_ts: float = 0.0
         self._last_activity_ts: float = time.time()
         self._db_dirty: bool = False
+        self._db_poisoned: bool = False
         self._active_session: str = ""
         self._jwt_secret: str = ""
         self._session_meta_cache: Optional[Dict[str, Any]] = None
@@ -203,8 +233,10 @@ class DriveStore:
             self._tmp_db_synced_session = ""
             self._tmp_db_file_id = ""
             self._tmp_db_remote_mtime = ""
+            self._tmp_db_remote_md5 = ""
             self._tmp_db_last_check_ts = 0.0
             self._db_dirty = False
+            self._db_poisoned = False
             for ext in ("", "-wal", "-shm", ".synced"):
                 p = Path(f"{self._tmp_db_path}{ext}")
                 if p.exists():
@@ -275,7 +307,9 @@ class DriveStore:
                     self._tmp_db_synced_session = ""
                     self._tmp_db_file_id = ""
                     self._tmp_db_remote_mtime = ""
+                    self._tmp_db_remote_md5 = ""
                     self._tmp_db_last_check_ts = 0.0
+                    self._db_poisoned = False
                 for child in list(self._tmp_root.glob("*")):
                     if child.name == "db":
                         continue
@@ -293,10 +327,19 @@ class DriveStore:
     # ------------------------------------------------------------------
     # OAuth2 token handling
     # ------------------------------------------------------------------
-    def _get_access_token(self, force_refresh: bool = False) -> str:
+    def _get_access_token(self, force_refresh: bool = False, failed_token: str = "") -> str:
         with self._token_lock:
             now = time.time()
             if not force_refresh and self._access_token and now < self._token_expires_at - 60:
+                return self._access_token
+            # Avoid refresh stampede if another thread already refreshed past `failed_token`.
+            if (
+                force_refresh
+                and failed_token
+                and self._access_token
+                and self._access_token != failed_token
+                and now < self._token_expires_at - 60
+            ):
                 return self._access_token
             cid = os.getenv("GOOGLE_CLIENT_ID", "").strip() or GOOGLE_CLIENT_ID
             csec = os.getenv("GOOGLE_CLIENT_SECRET", "").strip() or GOOGLE_CLIENT_SECRET
@@ -318,15 +361,30 @@ class DriveStore:
             return self._access_token
 
     def _drive_request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        is_idempotent = method.upper() in ("GET", "HEAD")
+        max_retries = 2 if is_idempotent else 0
         token = self._get_access_token()
-        headers = dict(kwargs.pop("headers", {}) or {})
-        headers["Authorization"] = f"Bearer {token}"
-        resp = self._client().request(method, url, headers=headers, **kwargs)
-        if resp.status_code == 401:
-            token = self._get_access_token(force_refresh=True)
+        base_headers = dict(kwargs.pop("headers", {}) or {})
+        refreshed_401 = False
+        attempt = 0
+        while True:
+            headers = dict(base_headers)
             headers["Authorization"] = f"Bearer {token}"
             resp = self._client().request(method, url, headers=headers, **kwargs)
-        return resp
+            if resp.status_code == 401 and not refreshed_401:
+                refreshed_401 = True
+                token = self._get_access_token(force_refresh=True, failed_token=token)
+                continue
+            if is_idempotent and attempt < max_retries and (resp.status_code == 429 or 500 <= resp.status_code < 600):
+                retry_after_raw = resp.headers.get("Retry-After", "").strip()
+                try:
+                    delay = min(4.0, max(0.2, float(retry_after_raw))) if retry_after_raw else (0.4 * (2 ** attempt))
+                except ValueError:
+                    delay = 0.4 * (2 ** attempt)
+                attempt += 1
+                time.sleep(delay)
+                continue
+            return resp
 
     # ------------------------------------------------------------------
     # Low-level Google Drive v3 helpers
@@ -346,16 +404,28 @@ class DriveStore:
             f"{DRIVE_API_BASE}/files",
             params={
                 "q": " and ".join(q_parts),
-                "fields": "files(id, name, mimeType, modifiedTime, size)",
+                "fields": "files(id, name, mimeType, modifiedTime, size, md5Checksum)",
+                "orderBy": "createdTime asc",
                 "pageSize": 10,
                 "spaces": "drive",
             },
         )
         r.raise_for_status()
         files = r.json().get("files", [])
+        if len(files) > 1:
+            _log.warning(
+                "Duplicate Drive entries found for '%s' in parent '%s' (%d matches); using oldest.",
+                name, parent_id, len(files),
+            )
         return files[0] if files else None
 
-    def _list_children(self, parent_id: str, is_folder: Optional[bool] = None, page_size: int = 500) -> List[Dict[str, Any]]:
+    def _list_children(
+        self,
+        parent_id: str,
+        is_folder: Optional[bool] = None,
+        page_size: int = 1000,
+        max_items: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
         q_parts = [f"'{_escape_drive_q(parent_id)}' in parents", "trashed = false"]
         if is_folder is True:
             q_parts.append(f"mimeType = '{FOLDER_MIME}'")
@@ -366,8 +436,8 @@ class DriveStore:
         while True:
             params: Dict[str, Any] = {
                 "q": " and ".join(q_parts),
-                "fields": "nextPageToken, files(id, name, mimeType, modifiedTime, size)",
-                "pageSize": min(1000, page_size),
+                "fields": "nextPageToken, files(id, name, mimeType, modifiedTime, size, md5Checksum)",
+                "pageSize": min(1000, max(1, page_size)),
                 "spaces": "drive",
             }
             if page_token:
@@ -377,9 +447,9 @@ class DriveStore:
             data = r.json()
             items.extend(data.get("files", []))
             page_token = data.get("nextPageToken")
-            if not page_token or len(items) >= page_size:
+            if not page_token or (max_items is not None and len(items) >= max_items):
                 break
-        return items
+        return items[:max_items] if max_items is not None else items
 
     def _ensure_folder(self, parent_id: str, name: str) -> str:
         cache_key = (parent_id, name)
@@ -415,7 +485,7 @@ class DriveStore:
         r = self._drive_request(
             "POST",
             f"{DRIVE_UPLOAD_BASE}/files",
-            params={"uploadType": "multipart", "fields": "id, name, modifiedTime, size"},
+            params={"uploadType": "multipart", "fields": "id, name, modifiedTime, size, md5Checksum"},
             headers={"Content-Type": f"multipart/related; boundary={boundary}"},
             content=body,
         )
@@ -426,7 +496,7 @@ class DriveStore:
         r = self._drive_request(
             "PATCH",
             f"{DRIVE_UPLOAD_BASE}/files/{file_id}",
-            params={"uploadType": "media", "fields": "id, name, modifiedTime, size"},
+            params={"uploadType": "media", "fields": "id, name, modifiedTime, size, md5Checksum"},
             headers={"Content-Type": mime_type},
             content=data,
         )
@@ -446,7 +516,7 @@ class DriveStore:
         return r.content
 
     def _get_file_meta(self, file_id: str) -> Optional[Dict[str, Any]]:
-        r = self._drive_request("GET", f"{DRIVE_API_BASE}/files/{file_id}", params={"fields": "id, name, modifiedTime, size, trashed"})
+        r = self._drive_request("GET", f"{DRIVE_API_BASE}/files/{file_id}", params={"fields": "id, name, modifiedTime, size, md5Checksum, trashed"})
         if r.status_code == 404:
             return None
         r.raise_for_status()
@@ -497,7 +567,10 @@ class DriveStore:
             if self.local_dev_mode:
                 f = self._local_root() / ".jwt_secret"
                 if f.exists():
-                    self._jwt_secret = f.read_text(encoding="utf-8").strip()
+                    secret = f.read_text(encoding="utf-8").strip()
+                    if len(secret) < 32:
+                        raise RuntimeError(f"Invalid or weak .jwt_secret for school '{self.school_code}'.")
+                    self._jwt_secret = secret
                 else:
                     self._jwt_secret = secrets.token_urlsafe(48)
                     f.write_text(self._jwt_secret, encoding="utf-8")
@@ -506,7 +579,10 @@ class DriveStore:
             root_id, _ = self._ensure_root_folders()
             existing = self._find_child(root_id, ".jwt_secret", is_folder=False)
             if existing:
-                self._jwt_secret = self._download_bytes(existing["id"]).decode("utf-8").strip()
+                secret = self._download_bytes(existing["id"]).decode("utf-8").strip()
+                if len(secret) < 32:
+                    raise RuntimeError(f"Invalid or weak Drive .jwt_secret for school '{self.school_code}'.")
+                self._jwt_secret = secret
             else:
                 self._jwt_secret = secrets.token_urlsafe(48)
                 self._upload_multipart(root_id, ".jwt_secret", self._jwt_secret.encode("utf-8"), "text/plain")
@@ -522,15 +598,13 @@ class DriveStore:
             if self.local_dev_mode:
                 meta_file = self._local_root() / "active_session.json"
                 if meta_file.exists():
-                    try:
-                        data = json.loads(meta_file.read_text(encoding="utf-8"))
-                        if data.get("current_session"):
-                            self._session_meta_cache = data
-                            self._session_meta_ts = now
-                            self._active_session = safe_session_label(data["current_session"])
-                            return json.loads(json.dumps(data))
-                    except Exception:
-                        pass
+                    data = json.loads(meta_file.read_text(encoding="utf-8"))
+                    if not isinstance(data, dict) or not data.get("current_session"):
+                        raise RuntimeError(f"Corrupt active_session.json for school '{self.school_code}'; refusing to overwrite.")
+                    self._session_meta_cache = data
+                    self._session_meta_ts = now
+                    self._active_session = safe_session_label(data["current_session"])
+                    return json.loads(json.dumps(data))
                 default_lbl = safe_session_label(str(now_ist().year))
                 meta = {
                     "current_session": default_lbl,
@@ -544,16 +618,14 @@ class DriveStore:
 
             root_id, _ = self._ensure_root_folders()
             existing = self._find_child(root_id, "active_session.json", is_folder=False)
-            if existing:
-                try:
-                    data = json.loads(self._download_bytes(existing["id"]).decode("utf-8"))
-                    if data.get("current_session"):
-                        self._session_meta_cache = data
-                        self._session_meta_ts = now
-                        self._active_session = safe_session_label(data["current_session"])
-                        return json.loads(json.dumps(data))
-                except Exception:
-                    pass
+            if existing is not None:
+                data = json.loads(self._download_bytes(existing["id"]).decode("utf-8"))
+                if not isinstance(data, dict) or not data.get("current_session"):
+                    raise RuntimeError(f"Corrupt Drive active_session.json for school '{self.school_code}'; refusing to overwrite.")
+                self._session_meta_cache = data
+                self._session_meta_ts = now
+                self._active_session = safe_session_label(data["current_session"])
+                return json.loads(json.dumps(data))
             default_lbl = safe_session_label(str(now_ist().year))
             meta = {
                 "current_session": default_lbl,
@@ -566,7 +638,7 @@ class DriveStore:
             return json.loads(json.dumps(meta))
 
     def save_session_meta(self, meta: Dict[str, Any]) -> None:
-        with self._lock:
+        with self._db_lock, self._lock:
             self._require_configured()
             payload = json.dumps(meta, indent=2).encode("utf-8")
             if self.local_dev_mode:
@@ -603,6 +675,79 @@ class DriveStore:
         d.mkdir(parents=True, exist_ok=True)
         return d / "school_data.db"
 
+    def _checkpoint_sqlite(self, target: Path) -> bool:
+        """Checkpoint WAL up to 3 times; return True if cleanly flushed (busy == 0)."""
+        conn = sqlite3.connect(str(target), timeout=30.0)
+        try:
+            for attempt in range(3):
+                row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+                busy = int(row[0]) if row else 0
+                if busy == 0:
+                    return True
+                if attempt < 2:
+                    time.sleep(0.1 * (attempt + 1))
+            return False
+        finally:
+            conn.close()
+
+    def _snapshot_sqlite_bytes(self, target: Path) -> bytes:
+        """Checkpoint WAL cleanly, or fall back to SQLite Online Backup API if busy."""
+        conn = sqlite3.connect(str(target), timeout=30.0)
+        try:
+            busy = 1
+            for attempt in range(3):
+                row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+                busy = int(row[0]) if row else 0
+                if busy == 0:
+                    break
+                if attempt < 2:
+                    time.sleep(0.1 * (attempt + 1))
+            if busy == 0:
+                return target.read_bytes()
+            _log.warning("WAL checkpoint busy for school '%s'; falling back to SQLite backup snapshot.", self.school_code)
+            fd, snap_name = tempfile.mkstemp(prefix="wb_snap_", suffix=".db", dir=str(self._tmp_root))
+            os.close(fd)
+            snap_path = Path(snap_name)
+            try:
+                dest_conn = sqlite3.connect(str(snap_path), timeout=30.0)
+                try:
+                    conn.backup(dest_conn)
+                    dest_conn.commit()
+                finally:
+                    dest_conn.close()
+                return snap_path.read_bytes()
+            finally:
+                try:
+                    if snap_path.exists():
+                        snap_path.unlink()
+                except Exception:
+                    pass
+        finally:
+            conn.close()
+
+    def _atomic_write_synced_snapshot(self, raw: bytes) -> None:
+        part_synced = self._tmp_db_dir / "school_data.db.synced.part"
+        try:
+            part_synced.write_bytes(raw)
+            os.replace(str(part_synced), str(self._tmp_db_synced_path))
+        finally:
+            if part_synced.exists():
+                try:
+                    part_synced.unlink()
+                except Exception:
+                    pass
+
+    def _unlink_wal_shm(self) -> bool:
+        ok = True
+        for ext in ("-wal", "-shm"):
+            wp = Path(f"{self._tmp_db_path}{ext}")
+            if wp.exists():
+                try:
+                    wp.unlink()
+                except Exception:
+                    ok = False
+        return ok
+
     def ensure_local_db(self, label: Optional[str] = None, force_pull: bool = False) -> Path:
         with self._lock:
             self._require_configured()
@@ -613,13 +758,24 @@ class DriveStore:
 
             now = time.time()
             self._tmp_db_dir.mkdir(parents=True, exist_ok=True)
-            need_pull = force_pull or (not self._tmp_db_path.exists()) or (self._tmp_db_session != lbl)
+            need_pull = (
+                force_pull
+                or self._db_poisoned
+                or (not self._tmp_db_path.exists())
+                or (self._tmp_db_session != lbl)
+            )
 
             if not need_pull and (now - self._tmp_db_last_check_ts > DB_META_CHECK_TTL_SEC) and not self._db_dirty:
                 if self._tmp_db_file_id:
                     meta = self._get_file_meta(self._tmp_db_file_id)
                     self._tmp_db_last_check_ts = now
-                    if meta is None or (meta.get("modifiedTime") and meta["modifiedTime"] != self._tmp_db_remote_mtime):
+                    rem_md5 = str((meta or {}).get("md5Checksum", "") or "")
+                    rem_mtime = str((meta or {}).get("modifiedTime", "") or "")
+                    if (
+                        meta is None
+                        or (self._tmp_db_remote_md5 and rem_md5 and rem_md5 != self._tmp_db_remote_md5)
+                        or (rem_mtime and rem_mtime != self._tmp_db_remote_mtime)
+                    ):
                         need_pull = True
                 else:
                     need_pull = True
@@ -627,91 +783,195 @@ class DriveStore:
             if need_pull:
                 folders = self._ensure_session_subfolders(lbl)
                 existing = self._find_child(folders["db"], "school_data.db", is_folder=False)
-                for ext in ("-wal", "-shm"):
-                    wp = Path(f"{self._tmp_db_path}{ext}")
-                    if wp.exists():
-                        wp.unlink()
                 if existing:
+                    expected_size_raw = existing.get("size")
+                    if expected_size_raw is not None and int(expected_size_raw) == 0:
+                        raise RuntimeError(
+                            f"Drive database 'school_data.db' is empty (0 bytes) for school '{self.school_code}' session '{lbl}'."
+                        )
                     raw = self._download_bytes(existing["id"])
-                    self._tmp_db_path.write_bytes(raw)
-                    self._tmp_db_synced_path.write_bytes(raw)
+                    if len(raw) == 0:
+                        raise RuntimeError(
+                            f"Downloaded empty 'school_data.db' for school '{self.school_code}' session '{lbl}'."
+                        )
+                    if expected_size_raw is not None and len(raw) != int(expected_size_raw):
+                        raise RuntimeError(
+                            f"Downloaded 'school_data.db' size mismatch for school '{self.school_code}' session '{lbl}'."
+                        )
+                    if not raw.startswith(_SQLITE_HEADER):
+                        raise RuntimeError(
+                            f"Downloaded 'school_data.db' is not a valid SQLite file for school '{self.school_code}' session '{lbl}'."
+                        )
+                    part_db = self._tmp_db_dir / "school_data.db.part"
+                    part_synced = self._tmp_db_dir / "school_data.db.synced.part"
+                    try:
+                        part_db.write_bytes(raw)
+                        part_synced.write_bytes(raw)
+                        os.replace(str(part_db), str(self._tmp_db_path))
+                        os.replace(str(part_synced), str(self._tmp_db_synced_path))
+                    finally:
+                        for part_p in (part_db, part_synced):
+                            if part_p.exists():
+                                try:
+                                    part_p.unlink()
+                                except Exception:
+                                    pass
+                    self._unlink_wal_shm()
                     self._tmp_db_synced_session = lbl
                     self._tmp_db_file_id = existing["id"]
-                    self._tmp_db_remote_mtime = str(existing.get("modifiedTime", ""))
+                    self._tmp_db_remote_mtime = str(existing.get("modifiedTime", "") or "")
+                    self._tmp_db_remote_md5 = str(existing.get("md5Checksum", "") or hashlib.md5(raw).hexdigest())
                 else:
+                    self._unlink_wal_shm()
                     for p_del in (self._tmp_db_path, self._tmp_db_synced_path):
                         if p_del.exists():
                             p_del.unlink()
                     self._tmp_db_synced_session = ""
                     self._tmp_db_file_id = ""
                     self._tmp_db_remote_mtime = ""
+                    self._tmp_db_remote_md5 = ""
                 self._tmp_db_session = lbl
                 self._tmp_db_last_check_ts = now
                 self._db_dirty = False
+                self._db_poisoned = False
 
             return self._tmp_db_path
 
     def checkpoint_and_sync_db(self, db_path: Optional[Path] = None, label: Optional[str] = None) -> None:
-        with self._lock:
+        with self._db_lock, self._lock:
             self._require_configured()
             self.touch()
-            lbl = safe_session_label(label or self.get_current_session())
-            target = Path(db_path) if db_path else (self._local_db_file(lbl) if self.local_dev_mode else self._tmp_db_path)
+            requested_lbl = safe_session_label(label) if label is not None else ""
+            if db_path is not None:
+                target = Path(db_path)
+            elif self.local_dev_mode:
+                target = self._local_db_file(requested_lbl or self.get_current_session())
+            else:
+                target = self._tmp_db_path
+
             if not target.exists():
                 return
-            conn = sqlite3.connect(str(target), timeout=30.0)
-            try:
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-            finally:
-                conn.close()
 
             if self.local_dev_mode:
+                self._checkpoint_sqlite(target)
                 self._db_dirty = False
                 return
 
+            try:
+                is_active_tmp = target.resolve() == self._tmp_db_path.resolve()
+            except Exception:
+                is_active_tmp = target == self._tmp_db_path
+
+            if is_active_tmp:
+                if not self._tmp_db_session:
+                    raise RuntimeError("Active temp DB session is unset; refusing to sync.")
+                if requested_lbl and requested_lbl != self._tmp_db_session:
+                    raise RuntimeError(
+                        f"Session mismatch: temp DB belongs to '{self._tmp_db_session}', cannot sync to '{requested_lbl}'."
+                    )
+                if self._db_poisoned:
+                    raise RuntimeError(
+                        f"Local DB cache for school '{self.school_code}' is poisoned after a prior error; refusing to sync."
+                    )
+                lbl = self._tmp_db_session
+            else:
+                lbl = requested_lbl or self.get_current_session()
+
+            raw = self._snapshot_sqlite_bytes(target)
+            uploaded_md5 = hashlib.md5(raw).hexdigest()
             self._db_dirty = True
-            raw = target.read_bytes()
-            is_active_tmp = (target == self._tmp_db_path and self._tmp_db_session == lbl)
+            folders: Optional[Dict[str, str]] = None
+            is_conflict = False
             try:
                 folders = self._ensure_session_subfolders(lbl)
                 if is_active_tmp and self._tmp_db_file_id:
+                    remote_meta = self._get_file_meta(self._tmp_db_file_id)
+                    if remote_meta is None:
+                        is_conflict = True
+                        raise RuntimeError(
+                            f"Drive DB file disappeared for school '{self.school_code}' session '{lbl}' (conflict)."
+                        )
+                    rem_md5 = str(remote_meta.get("md5Checksum", "") or "")
+                    rem_mtime = str(remote_meta.get("modifiedTime", "") or "")
+                    md5_conflict = bool(self._tmp_db_remote_md5 and rem_md5 and rem_md5 != self._tmp_db_remote_md5)
+                    mtime_conflict = bool(self._tmp_db_remote_mtime and rem_mtime and rem_mtime != self._tmp_db_remote_mtime)
+                    if md5_conflict or mtime_conflict:
+                        is_conflict = True
+                        raise RuntimeError(
+                            f"Concurrent Drive modification detected for school '{self.school_code}' session '{lbl}'. Please retry."
+                        )
                     meta = self._update_file_media(self._tmp_db_file_id, raw, "application/octet-stream")
                 else:
                     existing = self._find_child(folders["db"], "school_data.db", is_folder=False)
                     if existing:
+                        if is_active_tmp and not self._tmp_db_file_id:
+                            is_conflict = True
+                            raise RuntimeError(
+                                f"Concurrent Drive DB creation detected for school '{self.school_code}' session '{lbl}'. Please retry."
+                            )
                         meta = self._update_file_media(existing["id"], raw, "application/octet-stream")
                     else:
                         meta = self._upload_multipart(folders["db"], "school_data.db", raw, "application/octet-stream")
-            except Exception:
-                # Roll back local /tmp DB to last successfully synced Drive snapshot so a failed 502 write
-                # never lingers silently and gets uploaded by the next unrelated request.
+            except Exception as upload_exc:
+                # For ambiguous network/timeout failures, verify whether Drive actually stored our exact bytes before rolling back.
+                if is_active_tmp and (not is_conflict) and isinstance(upload_exc, (httpx.TimeoutException, httpx.TransportError)):
+                    check_meta: Optional[Dict[str, Any]] = None
+                    try:
+                        if self._tmp_db_file_id:
+                            check_meta = self._get_file_meta(self._tmp_db_file_id)
+                        elif folders is not None:
+                            check_meta = self._find_child(folders["db"], "school_data.db", is_folder=False)
+                    except Exception:
+                        check_meta = None
+                    if check_meta and str(check_meta.get("md5Checksum", "") or "").lower() == uploaded_md5.lower():
+                        self._tmp_db_file_id = str(check_meta["id"])
+                        self._tmp_db_remote_mtime = str(check_meta.get("modifiedTime", "") or "")
+                        self._tmp_db_remote_md5 = uploaded_md5
+                        self._tmp_db_last_check_ts = time.time()
+                        self._atomic_write_synced_snapshot(raw)
+                        self._tmp_db_synced_session = lbl
+                        self._db_dirty = False
+                        self._db_poisoned = False
+                        return
+
+                # Roll back local /tmp DB to last successfully synced Drive snapshot so a failed write never lingers.
+                rollback_ok = True
                 if is_active_tmp:
-                    for ext in ("-wal", "-shm"):
-                        wp = Path(f"{self._tmp_db_path}{ext}")
-                        if wp.exists():
-                            try:
-                                wp.unlink()
-                            except Exception:
-                                pass
+                    if not self._unlink_wal_shm():
+                        rollback_ok = False
                     if self._tmp_db_synced_path.exists() and self._tmp_db_synced_session == lbl:
+                        part_rb = self._tmp_db_dir / "school_data.db.rollback.part"
                         try:
-                            shutil.copy2(str(self._tmp_db_synced_path), str(self._tmp_db_path))
+                            shutil.copy2(str(self._tmp_db_synced_path), str(part_rb))
+                            os.replace(str(part_rb), str(self._tmp_db_path))
                         except Exception:
-                            pass
+                            rollback_ok = False
+                            if part_rb.exists():
+                                try:
+                                    part_rb.unlink()
+                                except Exception:
+                                    pass
                     elif self._tmp_db_path.exists():
                         try:
                             self._tmp_db_path.unlink()
+                            self._tmp_db_session = ""
                         except Exception:
-                            pass
-                        self._tmp_db_session = ""
-                self._db_dirty = False
+                            rollback_ok = False
+                if rollback_ok:
+                    self._db_dirty = False
+                    self._db_poisoned = is_conflict
+                else:
+                    self._db_dirty = True
+                    self._db_poisoned = True
                 raise
             if is_active_tmp:
-                self._tmp_db_file_id = meta["id"]
-                self._tmp_db_remote_mtime = str(meta.get("modifiedTime", ""))
+                self._tmp_db_file_id = str(meta["id"])
+                self._tmp_db_remote_mtime = str(meta.get("modifiedTime", "") or "")
+                self._tmp_db_remote_md5 = str(meta.get("md5Checksum", "") or uploaded_md5)
                 self._tmp_db_last_check_ts = time.time()
-                self._tmp_db_synced_path.write_bytes(raw)
+                self._atomic_write_synced_snapshot(raw)
                 self._tmp_db_synced_session = lbl
+                self._db_poisoned = False
             self._db_dirty = False
 
     def rename_session_folder(self, old_label: str, new_label: str) -> None:
@@ -737,10 +997,12 @@ class DriveStore:
                     json={"name": new_l},
                 )
                 r.raise_for_status()
-            self._folder_cache = {k: v for k, v in self._folder_cache.items() if k[1] != old_l}
+            self._folder_cache.pop((sessions_id, old_l), None)
             self._folder_cache[(sessions_id, new_l)] = old_folder["id"] if old_folder else self._ensure_folder(sessions_id, new_l)
             if self._tmp_db_session == old_l:
                 self._tmp_db_session = new_l
+            if self._tmp_db_synced_session == old_l:
+                self._tmp_db_synced_session = new_l
 
     def download_archived_db_temp(self, label: str) -> Optional[Path]:
         lbl = safe_session_label(label)
@@ -768,8 +1030,13 @@ class DriveStore:
             raw = self._download_bytes(db_file["id"])
             fd, tmp_name = tempfile.mkstemp(prefix=f"wb_arch_{lbl}_", suffix=".db", dir=str(self._tmp_root))
             os.close(fd)
-            Path(tmp_name).write_bytes(raw)
-            return Path(tmp_name)
+            tmp_path = Path(tmp_name)
+            try:
+                tmp_path.write_bytes(raw)
+                return tmp_path
+            except Exception:
+                self.remove_temp_file(tmp_path)
+                raise
 
     def create_new_temp_db(self) -> Path:
         self._tmp_root.mkdir(parents=True, exist_ok=True)
@@ -781,17 +1048,14 @@ class DriveStore:
         lbl = safe_session_label(label)
         with self._lock:
             self._require_configured()
-            conn = sqlite3.connect(str(temp_db_path), timeout=30.0)
-            try:
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-            finally:
-                conn.close()
             if self.local_dev_mode:
+                self._checkpoint_sqlite(temp_db_path)
                 dest = self._local_db_file(lbl)
                 shutil.copy2(str(temp_db_path), str(dest))
                 return
+            raw = self._snapshot_sqlite_bytes(temp_db_path)
             folders = self._ensure_session_subfolders(lbl)
-            self._upsert_bytes(folders["db"], "school_data.db", temp_db_path.read_bytes(), "application/octet-stream")
+            self._upsert_bytes(folders["db"], "school_data.db", raw, "application/octet-stream")
 
     def switch_active_session(self, new_label: str) -> None:
         lbl = safe_session_label(new_label)
@@ -801,8 +1065,10 @@ class DriveStore:
             self._tmp_db_synced_session = ""
             self._tmp_db_file_id = ""
             self._tmp_db_remote_mtime = ""
+            self._tmp_db_remote_md5 = ""
             self._tmp_db_last_check_ts = 0.0
             self._db_dirty = False
+            self._db_poisoned = False
             for ext in ("", "-wal", "-shm", ".synced"):
                 p = Path(f"{self._tmp_db_path}{ext}")
                 if p.exists():
@@ -815,7 +1081,7 @@ class DriveStore:
     # Photos & PDFs (100% stored in this school's Google Drive)
     # ------------------------------------------------------------------
     def upload_photo(self, filename: str, data: bytes, label: Optional[str] = None) -> str:
-        safe_name = Path(filename).name
+        safe_name = _validate_filename(filename)
         lbl = safe_session_label(label or self.get_current_session())
         with self._lock:
             self._require_configured()
@@ -836,14 +1102,12 @@ class DriveStore:
                 d = self._local_root() / "sessions" / lbl / "photos"
                 return {p.name for p in d.iterdir() if p.is_file()} if d.exists() else set()
             folders = self._ensure_session_subfolders(lbl)
-            return {f["name"] for f in self._list_children(folders["photos"], is_folder=False, page_size=500)}
+            return {f["name"] for f in self._list_children(folders["photos"], is_folder=False)}
 
     def download_photo_bytes(self, filename: str, label: Optional[str] = None) -> Optional[bytes]:
-        raw_name = str(filename or "")
-        if not raw_name or "/" in raw_name or "\\" in raw_name or ".." in raw_name or "\x00" in raw_name:
-            return None
-        safe_name = Path(raw_name).name
-        if not safe_name or safe_name != raw_name:
+        try:
+            safe_name = _validate_filename(filename)
+        except ValueError:
             return None
         lbl = safe_session_label(label or self.get_current_session())
         with self._lock:
@@ -858,8 +1122,9 @@ class DriveStore:
             return self._download_bytes(f["id"])
 
     def copy_photo_to_session(self, filename: str, old_label: str, new_label: str) -> str:
-        safe_name = Path(filename).name
-        if not safe_name:
+        try:
+            safe_name = _validate_filename(filename)
+        except ValueError:
             return ""
         old_l = safe_session_label(old_label)
         new_l = safe_session_label(new_label)
@@ -888,7 +1153,7 @@ class DriveStore:
             return safe_name
 
     def upload_pdf(self, filename: str, data: bytes, label: Optional[str] = None) -> str:
-        safe_name = Path(filename).name
+        safe_name = _validate_filename(filename)
         lbl = safe_session_label(label or self.get_current_session())
         with self._lock:
             self._require_configured()
@@ -925,7 +1190,7 @@ class DriveStore:
             pdf_f = self._find_child(sess_f["id"], "pdfs", is_folder=True)
             if not pdf_f:
                 return []
-            files = [f for f in self._list_children(pdf_f["id"], is_folder=False, page_size=500) if f["name"].lower().endswith(".pdf")]
+            files = [f for f in self._list_children(pdf_f["id"], is_folder=False) if f["name"].lower().endswith(".pdf")]
             files.sort(key=lambda x: x.get("modifiedTime", ""), reverse=True)
             out = []
             for f in files:
@@ -940,11 +1205,11 @@ class DriveStore:
             return out
 
     def download_pdf_bytes(self, filename: str, label: Optional[str] = None) -> Optional[bytes]:
-        raw_name = str(filename or "")
-        if not raw_name or "/" in raw_name or "\\" in raw_name or ".." in raw_name or "\x00" in raw_name:
+        try:
+            safe_name = _validate_filename(filename)
+        except ValueError:
             return None
-        safe_name = Path(raw_name).name
-        if safe_name != raw_name or not safe_name.lower().endswith(".pdf"):
+        if not safe_name.lower().endswith(".pdf"):
             return None
         lbl = safe_session_label(label or self.get_current_session())
         with self._lock:
@@ -968,9 +1233,7 @@ class DriveStore:
         """Store an arbitrary safe file (diary attachment / compressed MDM WebP) strictly in Google Drive."""
         if subfolder not in ("diary", "mdm_photos", "photos", "pdfs"):
             raise ValueError("Invalid session subfolder.")
-        safe_name = Path(filename).name
-        if not safe_name:
-            raise ValueError("Invalid filename.")
+        safe_name = _validate_filename(filename)
         lbl = safe_session_label(label or self.get_current_session())
         with self._lock:
             self._require_configured()
@@ -986,11 +1249,9 @@ class DriveStore:
     def download_session_file_bytes(self, subfolder: str, filename: str, label: Optional[str] = None) -> Optional[bytes]:
         if subfolder not in ("diary", "mdm_photos", "photos", "pdfs"):
             return None
-        raw_name = str(filename or "")
-        if not raw_name or "/" in raw_name or "\\" in raw_name or ".." in raw_name or "\x00" in raw_name:
-            return None
-        safe_name = Path(raw_name).name
-        if not safe_name or safe_name != raw_name:
+        try:
+            safe_name = _validate_filename(filename)
+        except ValueError:
             return None
         lbl = safe_session_label(label or self.get_current_session())
         with self._lock:
@@ -1014,11 +1275,13 @@ class DriveStore:
         """Delete a file from Google Drive; returns True only when deleted or already absent (404)."""
         if subfolder not in ("diary", "mdm_photos", "photos", "pdfs"):
             return False
-        safe_name = Path(filename).name
-        if not safe_name:
+        try:
+            safe_name = _validate_filename(filename)
+        except ValueError:
             return False
         lbl = safe_session_label(label or self.get_current_session())
         with self._lock:
+            self._require_configured()
             if self.local_dev_mode:
                 p = self._local_root() / "sessions" / lbl / subfolder / safe_name
                 if not p.exists():
@@ -1048,8 +1311,9 @@ class DriveStore:
         if not path:
             return
         try:
-            p = Path(path)
-            if p.exists() and str(p).startswith(str(self._tmp_root)):
+            p = Path(path).resolve()
+            root = self._tmp_root.resolve()
+            if p.is_relative_to(root) and p != root and p.exists():
                 p.unlink()
         except Exception:
             pass
@@ -1074,42 +1338,7 @@ class TenantStoreManager:
             except Exception:
                 pass
 
-    def purge_idle_all(self) -> int:
-        purged = 0
-        with self._lock:
-            items = list(self._stores.items())
-        for sc, store in items:
-            if store.purge_temp_db_if_idle():
-                purged += 1
-        # Evict oldest idle stores beyond MAX_CACHED_TENANTS (acquiring per-store _db_lock first!)
-        with self._lock:
-            overflow = len(self._stores) - MAX_CACHED_TENANTS
-            if overflow > 0:
-                candidates = sorted((s._last_activity_ts, k, s) for k, s in self._stores.items())
-                evicted = 0
-                for _, k, s in candidates:
-                    if evicted >= overflow:
-                        break
-                    if not s._db_lock.acquire(blocking=False):
-                        continue
-                    try:
-                        with s._lock:
-                            if s._active_ops > 0 or s._db_dirty:
-                                continue
-                        self._stores.pop(k, None)
-                        s.wipe_temp_dir()
-                        evicted += 1
-                    finally:
-                        s._db_lock.release()
-        return purged
-
-    def get_store(self, school_code: str) -> DriveStore:
-        sc = normalize_school_code(school_code)
-        if not sc:
-            raise StorageNotConfiguredError("School code is required.")
-        with self._lock:
-            if sc in self._stores:
-                return self._stores[sc]
+    def _build_store(self, sc: str) -> DriveStore:
         pub = tenant_registry.get_school_public(sc)
         if not pub or not pub["is_active"]:
             raise StorageNotConfiguredError(f"School '{sc}' not found or disabled.")
@@ -1118,36 +1347,123 @@ class TenantStoreManager:
             refresh_tok = tenant_registry.get_school_refresh_token(sc)
             if not refresh_tok:
                 raise StorageNotConfiguredError(f"Google Drive token missing for school '{sc}'.")
-            store = DriveStore(sc, refresh_token=refresh_tok, linked_email=pub["drive_email"])
-        elif dev_dir:
-            store = DriveStore(sc, refresh_token="", linked_email=pub["drive_email"], local_dev_root=Path(dev_dir))
-        else:
-            raise StorageNotConfiguredError(f"Multi-school storage is not configured for '{sc}'.")
+            return DriveStore(sc, refresh_token=refresh_tok, linked_email=pub["drive_email"])
+        if tenant_registry.local_dev_mode and dev_dir:
+            return DriveStore(sc, refresh_token="", linked_email=pub["drive_email"], local_dev_root=Path(dev_dir))
+        raise StorageNotConfiguredError(f"Multi-school storage is not configured for '{sc}'.")
+
+    def purge_idle_all(self) -> int:
+        purged = 0
+        with self._lock:
+            items = list(self._stores.items())
+        for _, store in items:
+            if store.purge_temp_db_if_idle():
+                purged += 1
+        # Evict oldest idle stores beyond MAX_CACHED_TENANTS; wipe temp dirs outside manager lock!
+        to_wipe: List[DriveStore] = []
+        with self._lock:
+            overflow = len(self._stores) - MAX_CACHED_TENANTS
+            if overflow > 0:
+                candidates = sorted((s._last_activity_ts, k, s) for k, s in self._stores.items())
+                for _, k, s in candidates:
+                    if len(to_wipe) >= overflow:
+                        break
+                    if not s._db_lock.acquire(blocking=False):
+                        continue
+                    try:
+                        with s._lock:
+                            if s._active_ops > 0 or s._db_dirty:
+                                continue
+                        popped = self._stores.pop(k, None)
+                        if popped is not None:
+                            to_wipe.append(popped)
+                    finally:
+                        s._db_lock.release()
+        for s in to_wipe:
+            s.wipe_temp_dir()
+        return purged
+
+    @contextlib.contextmanager
+    def acquire_store(self, school_code: str):
+        sc = normalize_school_code(school_code)
+        if not sc:
+            raise StorageNotConfiguredError("School code is required.")
+        store: Optional[DriveStore] = None
+        discard: Optional[DriveStore] = None
+        with self._lock:
+            existing = self._stores.get(sc)
+            if existing is not None:
+                existing.enter_op()
+                store = existing
+        if store is None:
+            candidate = self._build_store(sc)
+            with self._lock:
+                existing = self._stores.get(sc)
+                if existing is not None:
+                    existing.enter_op()
+                    store = existing
+                    discard = candidate
+                else:
+                    candidate.enter_op()
+                    self._stores[sc] = candidate
+                    store = candidate
+            if discard is not None:
+                discard.wipe_temp_dir()
+        try:
+            yield store
+        finally:
+            store.exit_op()
+
+    def get_store(self, school_code: str) -> DriveStore:
+        sc = normalize_school_code(school_code)
+        if not sc:
+            raise StorageNotConfiguredError("School code is required.")
         with self._lock:
             if sc in self._stores:
-                store.wipe_temp_dir()
-                return self._stores[sc]
-            self._stores[sc] = store
-            return store
+                s = self._stores[sc]
+                s.touch()
+                return s
+        candidate = self._build_store(sc)
+        discard: Optional[DriveStore] = None
+        with self._lock:
+            if sc in self._stores:
+                s = self._stores[sc]
+                s.touch()
+                discard = candidate
+            else:
+                candidate.touch()
+                self._stores[sc] = candidate
+                s = candidate
+        if discard is not None:
+            discard.wipe_temp_dir()
+        return s
 
     def upsert_store(self, school_code: str, refresh_token: str, linked_email: str = "") -> DriveStore:
         sc = normalize_school_code(school_code)
+        existing: Optional[DriveStore] = None
         with self._lock:
             if sc in self._stores:
-                self._stores[sc].update_credentials(refresh_token, linked_email)
-                return self._stores[sc]
-            dev_dir = os.getenv("LOCAL_DEV_STORAGE_DIR", "").strip() or LOCAL_DEV_STORAGE_DIR
-            local_root = Path(dev_dir) if (dev_dir and not refresh_token) else None
-            store = DriveStore(sc, refresh_token=refresh_token, linked_email=linked_email, local_dev_root=local_root)
-            self._stores[sc] = store
-            return store
+                existing = self._stores[sc]
+                existing.enter_op()
+            else:
+                dev_dir = os.getenv("LOCAL_DEV_STORAGE_DIR", "").strip() or LOCAL_DEV_STORAGE_DIR
+                local_root = Path(dev_dir) if (dev_dir and tenant_registry.local_dev_mode and not refresh_token) else None
+                store = DriveStore(sc, refresh_token=refresh_token, linked_email=linked_email, local_dev_root=local_root)
+                self._stores[sc] = store
+                return store
+        try:
+            existing.update_credentials(refresh_token, linked_email)
+        finally:
+            existing.exit_op()
+        return existing
 
     def wipe_all(self) -> None:
         self._stop_event.set()
         with self._lock:
-            for s in list(self._stores.values()):
-                s.wipe_temp_dir()
+            stores = list(self._stores.values())
             self._stores.clear()
+        for s in stores:
+            s.wipe_temp_dir()
         tenant_registry.close()
 
 
@@ -1177,6 +1493,12 @@ def bind_tenant_store(store: DriveStore):
 
 @contextlib.contextmanager
 def bind_school_code(school_code: str):
-    store = store_manager.get_store(school_code)
-    with bind_tenant_store(store):
-        yield store
+    with store_manager.acquire_store(school_code) as store:
+        tok = _ACTIVE_TENANT_STORE.set(store)
+        try:
+            yield store
+        finally:
+            try:
+                _ACTIVE_TENANT_STORE.reset(tok)
+            except ValueError:
+                _ACTIVE_TENANT_STORE.set(None)

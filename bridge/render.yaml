@@ -3,12 +3,21 @@ services:
     name: wb-school-bridge
     runtime: docker
     plan: free
+    region: singapore  # Safe default near West Bengal for lower latency
     rootDir: bridge
     dockerfilePath: ./Dockerfile
     healthCheckPath: /api/health
     envVars:
       - key: ALLOWED_ORIGINS
         value: https://ayushsomsadya-beep.github.io
+      - key: OPENBLAS_NUM_THREADS
+        value: "1"
+      - key: OMP_NUM_THREADS
+        value: "1"
+      - key: MALLOC_TRIM_THRESHOLD_
+        value: "100000"
+      - key: STATE_SIGNING_SECRET
+        sync: false
       - key: TURSO_DATABASE_URL
         sync: false
       - key: TURSO_AUTH_TOKEN

@@ -4,6 +4,7 @@ Zero persistent Render storage: photos and PDFs sync directly to Google Drive,
 and pandas / ortools / weasyprint are lazy-imported to keep Render Free RAM low.
 """
 import os
+import io
 import gc
 import re
 import html
@@ -11,8 +12,10 @@ import json
 import math
 import base64
 import shutil
+import secrets
 import sqlite3
 import datetime
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -115,8 +118,74 @@ def _normalize_class_query(class_name: str, section: str = "") -> Tuple[str, str
     norm_class = f"Class {label}" if label and not label.lower().startswith("class ") else raw
     return norm_class, (sec or "A")
 
+_TRUSTED_SVG_URIS: set = set()
+_TRUSTED_SVG_LOCK = threading.Lock()
+
+def _register_trusted_svg_uri(uri: str) -> str:
+    with _TRUSTED_SVG_LOCK:
+        if len(_TRUSTED_SVG_URIS) > 256:
+            _TRUSTED_SVG_URIS.clear()
+        _TRUSTED_SVG_URIS.add(uri)
+    return uri
+
+def _is_trusted_svg_uri(uri: str) -> bool:
+    with _TRUSTED_SVG_LOCK:
+        return uri in _TRUSTED_SVG_URIS
+
+def _parse_strict_int(val: Any, min_val: Optional[int] = None, max_val: Optional[int] = None) -> int:
+    if isinstance(val, bool):
+        raise ValueError("Boolean is not a valid integer.")
+    if isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer():
+            raise ValueError(f"Invalid integer '{val}'.")
+        n = int(val)
+    elif isinstance(val, int):
+        n = val
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s:
+            raise ValueError("Empty string is not a valid integer.")
+        if s.startswith(("+", "-")):
+            digits = s[1:]
+            if not (digits.isascii() and digits.isdigit()):
+                raise ValueError(f"Invalid integer '{val}'.")
+        elif not (s.isascii() and s.isdigit()):
+            raise ValueError(f"Invalid integer '{val}'.")
+        n = int(s)
+    else:
+        raise ValueError(f"Invalid integer '{val}'.")
+    if min_val is not None and n < min_val:
+        raise ValueError(f"Value {n} must be >= {min_val}.")
+    if max_val is not None and n > max_val:
+        raise ValueError(f"Value {n} must be <= {max_val}.")
+    return n
+
+def _parse_time_minutes(time_str: Any) -> int:
+    """Parse 24h HH:MM or 12h HH:MM AM/PM strictly into minutes since midnight."""
+    s = str(time_str if time_str is not None else "").strip()
+    if not s:
+        raise ValueError("Time cannot be empty.")
+    m24 = re.fullmatch(r"(\d{1,2}):(\d{2})", s)
+    if m24 and s[0].isascii():
+        hh, mm = int(m24.group(1)), int(m24.group(2))
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            return hh * 60 + mm
+        raise ValueError(f"Invalid 24-hour time '{s}'. Use HH:MM (00:00–23:59).")
+    m12 = re.fullmatch(r"(\d{1,2}):(\d{2})\s*([AaPp][Mm])", s)
+    if m12 and s[0].isascii():
+        hh, mm, mer = int(m12.group(1)), int(m12.group(2)), m12.group(3).upper()
+        if 1 <= hh <= 12 and 0 <= mm <= 59:
+            hh24 = (hh % 12) + (12 if mer == "PM" else 0)
+            return hh24 * 60 + mm
+    raise ValueError(f"Invalid time format '{s}'. Use HH:MM (e.g., '11:00' or '13:30').")
+
+def _format_minutes_hhmm(minutes: int) -> str:
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
 def _find_class_row(conn: sqlite3.Connection, class_name: str, section: str = "") -> Optional[sqlite3.Row]:
-    norm_c, norm_s = _normalize_class_query(class_name, section)
+    raw_c = str(class_name or "").strip()
+    section_clean = str(section or "").strip().upper()
+    norm_c, norm_s = _normalize_class_query(raw_c, section_clean)
     row = conn.execute(
         "SELECT * FROM classes WHERE LOWER(class_name) = LOWER(?) AND UPPER(section) = UPPER(?) AND is_active = 1",
         (norm_c, norm_s),
@@ -124,51 +193,66 @@ def _find_class_row(conn: sqlite3.Connection, class_name: str, section: str = ""
     if row:
         return row
     # Also match raw (class_name, section) directly so classes saved as "X" / "10" / "XI-Sci" always resolve!
-    raw_c = class_name.strip()
-    raw_s = (section or "").strip().upper() or norm_s
+    raw_s = section_clean or norm_s
     row = conn.execute(
         "SELECT * FROM classes WHERE LOWER(class_name) = LOWER(?) AND UPPER(section) = UPPER(?) AND is_active = 1",
         (raw_c, raw_s),
     ).fetchone()
     if row:
         return row
-    # Try matching combined string directly (e.g., "X-A" or "Class X-A")
+    # Try matching combined string directly (e.g., "X-A" or "Class X-A") only when no conflicting section given
     row = conn.execute(
         "SELECT * FROM classes WHERE is_active = 1 AND (LOWER(class_name || '-' || section) = LOWER(?) OR LOWER(class_name || ' ' || section) = LOWER(?))",
         (raw_c, raw_c),
     ).fetchone()
-    if row:
+    if row and (not section_clean or str(row["section"] or "").upper() == section_clean):
         return row
-    if not section:
+    if not section_clean:
         rows = conn.execute("SELECT * FROM classes WHERE LOWER(class_name) IN (LOWER(?), LOWER(?)) AND is_active = 1", (norm_c, raw_c)).fetchall()
         if len(rows) == 1:
             return rows[0]
     return None
 
-def _find_teacher_row(conn: sqlite3.Connection, identifier: str, active_only: bool = False) -> Optional[sqlite3.Row]:
+def _find_teacher_row(
+    conn: sqlite3.Connection,
+    identifier: str,
+    active_only: bool = False,
+    exclude_admin: bool = False,
+) -> Optional[sqlite3.Row]:
     q = str(identifier or "").strip()
     if not q:
         return None
-    act_sql = " AND is_active = 1" if active_only else ""
-    if q.isdigit():
-        row = conn.execute(f"SELECT * FROM teachers WHERE id = ?{act_sql}", (int(q),)).fetchone()
+    clauses = []
+    if active_only:
+        clauses.append("is_active = 1")
+    if exclude_admin:
+        clauses.append("UPPER(designation) != 'ADMIN'")
+    extra_sql = (" AND " + " AND ".join(clauses)) if clauses else ""
+    if q.isascii() and q.isdigit():
+        row = conn.execute(f"SELECT * FROM teachers WHERE id = ?{extra_sql}", (int(q),)).fetchone()
         if row:
             return row
     # Exact short_code match
-    row = conn.execute(f"SELECT * FROM teachers WHERE UPPER(short_code) = UPPER(?){act_sql}", (q,)).fetchone()
+    row = conn.execute(f"SELECT * FROM teachers WHERE UPPER(short_code) = UPPER(?){extra_sql}", (q,)).fetchone()
     if row:
         return row
     # Exact name match
-    row = conn.execute(f"SELECT * FROM teachers WHERE LOWER(name) = LOWER(?){act_sql}", (q,)).fetchone()
+    row = conn.execute(f"SELECT * FROM teachers WHERE LOWER(name) = LOWER(?){extra_sql}", (q,)).fetchone()
     if row:
         return row
-    # Partial name match
-    rows = conn.execute(f"SELECT * FROM teachers WHERE LOWER(name) LIKE LOWER(?){act_sql}", (f"%{q}%",)).fetchall()
+    # Partial name match (reject ambiguity when >1 active match!)
+    rows = conn.execute(f"SELECT * FROM teachers WHERE LOWER(name) LIKE LOWER(?){extra_sql}", (f"%{q}%",)).fetchall()
     if len(rows) == 1:
         return rows[0]
     if len(rows) > 1:
         active = [r for r in rows if r["is_active"]]
-        return active[0] if active else rows[0]
+        if len(active) == 1:
+            return active[0]
+        if len(active) > 1:
+            matches = ", ".join(f"{r['name']} ({r['short_code']})" for r in active[:6])
+            raise ValueError(f"Ambiguous teacher '{q}' matches multiple active teachers: {matches}. Specify short_code or full name.")
+        matches = ", ".join(f"{r['name']} ({r['short_code']})" for r in rows[:6])
+        raise ValueError(f"Ambiguous teacher '{q}' matches multiple teachers: {matches}. Specify short_code or full name.")
     return None
 
 def _safe_filename(text: str, max_len: int = 60) -> str:
@@ -209,22 +293,41 @@ def _wbbse_grade(percentage: float) -> Tuple[str, str]:
     return "D", "Disqualified"
 
 def _store_teacher_photo(photo_path: str, short_code: str) -> str:
-    """Persist a teacher photo filename (already uploaded to Google Drive) or upload local file bytes."""
+    """Persist a validated Drive photo reference ('drive:<filename>') or base64 image data URI."""
     if not photo_path:
         return ""
     raw_val = str(photo_path).strip()
     if raw_val.startswith("drive:"):
-        return Path(raw_val[6:]).name
-    src = Path(raw_val)
-    if src.exists() and src.is_file():
-        ext = src.suffix.lower() if src.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") else ".jpg"
+        tail = raw_val[6:].strip()
+        if not tail or "/" in tail or "\\" in tail or tail in (".", ".."):
+            raise ValueError("Invalid Drive photo reference.")
+        return Path(tail).name
+    m = re.match(r"^data:image/(png|jpeg|jpg|webp);base64,(.+)$", raw_val, flags=re.IGNORECASE | re.DOTALL)
+    if m:
+        fmt = m.group(1).lower()
+        ext = ".jpg" if fmt in ("jpeg", "jpg") else f".{fmt}"
+        try:
+            img_bytes = base64.b64decode(m.group(2).strip(), validate=True)
+        except Exception:
+            raise ValueError("Invalid base64 image data URI.")
+        if not img_bytes or len(img_bytes) > 5 * 1024 * 1024:
+            raise ValueError("Photo image must be non-empty and at most 5 MB.")
+        try:
+            from PIL import Image
+            with Image.open(io.BytesIO(img_bytes)) as im:
+                im.verify()
+        except Exception:
+            raise ValueError("Photo data URI is not a valid image.")
         fname = f"{_safe_filename(short_code.upper(), 20)}{ext}"
-        get_active_store().upload_photo(fname, src.read_bytes())
+        get_active_store().upload_photo(fname, img_bytes)
         return fname
-    return src.name
+    raise ValueError(
+        "Unsupported photo_path. Provide a 'drive:<filename>' reference or a "
+        "data:image/(png|jpeg|jpg|webp);base64, URI."
+    )
 
 def _image_to_data_uri(photo_path: str, fallback_code: str = "T", photo_cache: Optional[Dict[str, Optional[bytes]]] = None) -> str:
-    """Embed a teacher photo directly from Google Drive as base64 data URI (with per-render cache)."""
+    """Embed a teacher photo as a resized/compressed thumbnail data URI (with per-render cache)."""
     if photo_path:
         fname = Path(str(photo_path).replace("drive:", "")).name
         if photo_cache is not None and fname in photo_cache:
@@ -236,11 +339,28 @@ def _image_to_data_uri(photo_path: str, fallback_code: str = "T", photo_cache: O
                 raw_bytes = None
             if photo_cache is not None:
                 photo_cache[fname] = raw_bytes
-        if raw_bytes:
-            mime_map = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
-            mime = mime_map.get(Path(fname).suffix.lower(), "image/png")
-            b64 = base64.b64encode(raw_bytes).decode("ascii")
-            return f"data:{mime};base64,{b64}"
+        if raw_bytes and len(raw_bytes) <= 10 * 1024 * 1024:
+            try:
+                from PIL import Image, ImageOps
+                with Image.open(io.BytesIO(raw_bytes)) as img:
+                    img = ImageOps.exif_transpose(img)
+                    img.thumbnail((120, 140))
+                    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                        rgba = img.convert("RGBA")
+                        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                        bg.paste(rgba, mask=rgba.split()[-1])
+                        out_img = bg
+                    elif img.mode != "RGB":
+                        out_img = img.convert("RGB")
+                    else:
+                        out_img = img
+                    buf = io.BytesIO()
+                    out_img.save(buf, format="JPEG", quality=82, optimize=True)
+                    thumb_bytes = buf.getvalue()
+                b64 = base64.b64encode(thumb_bytes).decode("ascii")
+                return f"data:image/jpeg;base64,{b64}"
+            except Exception:
+                pass
     label = html.escape((fallback_code or "T")[:3].upper())
     svg = (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="80" height="92" viewBox="0 0 80 92">'
@@ -252,7 +372,7 @@ def _image_to_data_uri(photo_path: str, fallback_code: str = "T", photo_cache: O
         f'</svg>'
     )
     b64_svg = base64.b64encode(svg.encode("utf-8")).decode("ascii")
-    return f"data:image/svg+xml;base64,{b64_svg}"
+    return _register_trusted_svg_uri(f"data:image/svg+xml;base64,{b64_svg}")
 
 # ==============================================================================
 # MODULE A: TEACHER MANAGEMENT & PHOTO UPLOAD
@@ -290,13 +410,14 @@ def add_teacher_profile(
         return {"status": "error", "error": "At least one subject must be specified."}
 
     try:
-        max_p = int(max_periods_per_week)
-        if not (1 <= max_p <= 48):
-            raise ValueError
+        max_p = _parse_strict_int(max_periods_per_week, 1, 48)
     except Exception:
         return {"status": "error", "error": "'max_periods_per_week' must be an integer between 1 and 48."}
 
-    saved_photo = _store_teacher_photo(photo_path, short_code) if photo_path else ""
+    try:
+        saved_photo = _store_teacher_photo(photo_path, short_code) if photo_path else ""
+    except ValueError as e:
+        return {"status": "error", "error": str(e)}
 
     with get_conn() as conn:
         existing = conn.execute(
@@ -348,10 +469,12 @@ def list_teachers(include_inactive: bool = False) -> dict:
         sql = "SELECT * FROM teachers" + ("" if include_inactive else " WHERE is_active = 1") + " ORDER BY id"
         rows = conn.execute(sql).fetchall()
 
+    photo_check_error = ""
     try:
         drive_photos = get_active_store().list_photos()
-    except Exception:
+    except Exception as e:
         drive_photos = set()
+        photo_check_error = f"{type(e).__name__}: {e}"
     teachers = []
     missing_photos = []
     for r in rows:
@@ -365,7 +488,7 @@ def list_teachers(include_inactive: bool = False) -> dict:
             "name": r["name"],
             "short_code": r["short_code"],
             "designation": r["designation"],
-            "subjects": json.loads(r["subjects"] or "[]"),
+            "subjects": _parse_subjects_list(r["subjects"]),
             "max_periods_per_week": r["max_periods_per_week"],
             "phone": r["phone"] or "",
             "photo_uploaded": has_photo,
@@ -373,13 +496,16 @@ def list_teachers(include_inactive: bool = False) -> dict:
             "is_active": bool(r["is_active"]),
         })
 
-    return {
+    result = {
         "status": "ok",
         "total_teachers": len(teachers),
         "photos_uploaded_count": sum(1 for t in teachers if t["photo_uploaded"]),
         "missing_photos": missing_photos,
         "teachers": teachers,
     }
+    if photo_check_error:
+        result["photo_check_error"] = photo_check_error
+    return result
 
 # ==============================================================================
 # MODULE B: CLASH-FREE ROUTINE MAKER (GOOGLE OR-TOOLS CP-SAT)
@@ -419,8 +545,14 @@ def generate_master_routine(
         if not days:
             days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 
-    periods_per_day = max(1, min(8, int(periods_per_day)))
-    saturday_periods = max(0, min(periods_per_day, int(saturday_periods)))
+    try:
+        periods_per_day = _parse_strict_int(periods_per_day, 1, 8)
+    except ValueError:
+        return {"status": "error", "error": "'periods_per_day' must be an integer between 1 and 8."}
+    try:
+        saturday_periods = _parse_strict_int(saturday_periods, 0, periods_per_day)
+    except ValueError:
+        return {"status": "error", "error": f"'saturday_periods' must be an integer between 0 and {periods_per_day}."}
 
     # Build available slots list
     slots_by_day: Dict[str, List[int]] = {}
@@ -432,6 +564,8 @@ def generate_master_routine(
             for p in slots_by_day[d]:
                 all_slots.append((d, p))
     total_slots_per_class = len(all_slots)
+    if total_slots_per_class <= 0:
+        return {"status": "error", "error": "No available timetable slots (total_slots_per_class <= 0). Existing routines preserved."}
 
     with get_conn() as conn:
         t_rows = conn.execute("SELECT * FROM teachers WHERE is_active = 1 AND UPPER(designation) != 'ADMIN' ORDER BY id").fetchall()
@@ -486,10 +620,32 @@ def generate_master_routine(
                 }
         elif isinstance(classes_config, dict):
             for cname_key, subj_map in classes_config.items():
+                if not isinstance(subj_map, dict):
+                    return {"status": "error", "error": f"Subject allocation for class '{cname_key}' must be a JSON object."}
                 crow = _find_class_row(conn, cname_key)
                 if not crow:
                     return {"status": "error", "error": f"Class '{cname_key}' not found in database."}
-                clean_map = {_canonical_subject(k): int(v) for k, v in subj_map.items() if int(v) > 0}
+                clean_map: Dict[str, int] = {}
+                seen_canon: set = set()
+                for k, v in subj_map.items():
+                    canon = _canonical_subject(k)
+                    if not canon:
+                        return {"status": "error", "error": f"Empty subject name in class '{cname_key}'."}
+                    ck = canon.lower()
+                    if ck in seen_canon:
+                        return {
+                            "status": "error",
+                            "error": f"Duplicate canonical subject '{canon}' in class '{crow['class_name']}-{crow['section']}'. Combine aliases into one entry.",
+                        }
+                    seen_canon.add(ck)
+                    try:
+                        cnt = _parse_strict_int(v, 0, total_slots_per_class)
+                    except ValueError as e:
+                        return {"status": "error", "error": f"Invalid period count for '{canon}' in class '{cname_key}': {e}"}
+                    if cnt > 0:
+                        clean_map[canon] = cnt
+                if not clean_map:
+                    return {"status": "error", "error": f"Class '{crow['class_name']}-{crow['section']}' has 0 requested periods. Existing routines preserved."}
                 resolved_classes[crow["id"]] = {
                     "class_id": crow["id"],
                     "label": f"{crow['class_name']}-{crow['section']}",
@@ -497,10 +653,35 @@ def generate_master_routine(
                 }
         elif isinstance(classes_config, list):
             for entry in classes_config:
+                if not isinstance(entry, dict):
+                    return {"status": "error", "error": "Each item in classes_config list must be an object."}
+                subj_map = entry.get("subjects")
+                if not isinstance(subj_map, dict):
+                    return {"status": "error", "error": f"'subjects' for class '{entry.get('class_name')}' must be a JSON object."}
                 crow = _find_class_row(conn, entry.get("class_name", ""), entry.get("section", ""))
                 if not crow:
                     return {"status": "error", "error": f"Class '{entry.get('class_name')}' not found in database."}
-                clean_map = {_canonical_subject(k): int(v) for k, v in entry.get("subjects", {}).items() if int(v) > 0}
+                clean_map = {}
+                seen_canon = set()
+                for k, v in subj_map.items():
+                    canon = _canonical_subject(k)
+                    if not canon:
+                        return {"status": "error", "error": f"Empty subject name in class '{crow['class_name']}-{crow['section']}'."}
+                    ck = canon.lower()
+                    if ck in seen_canon:
+                        return {
+                            "status": "error",
+                            "error": f"Duplicate canonical subject '{canon}' in class '{crow['class_name']}-{crow['section']}'. Combine aliases into one entry.",
+                        }
+                    seen_canon.add(ck)
+                    try:
+                        cnt = _parse_strict_int(v, 0, total_slots_per_class)
+                    except ValueError as e:
+                        return {"status": "error", "error": f"Invalid period count for '{canon}' in class '{crow['class_name']}-{crow['section']}': {e}"}
+                    if cnt > 0:
+                        clean_map[canon] = cnt
+                if not clean_map:
+                    return {"status": "error", "error": f"Class '{crow['class_name']}-{crow['section']}' has 0 requested periods. Existing routines preserved."}
                 resolved_classes[crow["id"]] = {
                     "class_id": crow["id"],
                     "label": f"{crow['class_name']}-{crow['section']}",
@@ -515,20 +696,25 @@ def generate_master_routine(
     issues = []
     missing_subjects = {}
     subject_demand: Dict[str, int] = {}
+    subject_display: Dict[str, str] = {}
     total_demand = 0
 
     for cid, cinfo in resolved_classes.items():
         c_total = sum(cinfo["subjects"].values())
         total_demand += c_total
+        if c_total <= 0:
+            issues.append(f"Class {cinfo['label']} has 0 scheduled periods requested.")
         if c_total > total_slots_per_class:
             issues.append(
                 f"Class {cinfo['label']} requires {c_total} periods/week, "
                 f"but only {total_slots_per_class} slots exist ({days}, {periods_per_day}/day, Sat={saturday_periods})."
             )
         for subj, cnt in cinfo["subjects"].items():
-            subject_demand[subj] = subject_demand.get(subj, 0) + cnt
-            if not teachers_by_subject.get(subj.lower()):
-                missing_subjects.setdefault(subj, []).append(cinfo["label"])
+            skey = subj.lower()
+            subject_demand[skey] = subject_demand.get(skey, 0) + cnt
+            subject_display.setdefault(skey, subj)
+            if not teachers_by_subject.get(skey):
+                missing_subjects.setdefault(subject_display[skey], []).append(cinfo["label"])
 
     if missing_subjects:
         for subj, clist in missing_subjects.items():
@@ -541,14 +727,14 @@ def generate_master_routine(
             f"Deficit: {total_demand - total_capacity} periods."
         )
 
-    for subj, dem in subject_demand.items():
-        eligible = teachers_by_subject.get(subj.lower(), [])
+    for skey, dem in subject_demand.items():
+        eligible = teachers_by_subject.get(skey, [])
         if eligible:
             cap = sum(teachers[tid]["max_periods"] for tid in eligible)
             if dem > cap:
                 t_names = ", ".join(f"{teachers[tid]['short_code']}({teachers[tid]['max_periods']})" for tid in eligible)
                 issues.append(
-                    f"Subject '{subj}' needs {dem} periods/week, but eligible teachers [{t_names}] "
+                    f"Subject '{subject_display[skey]}' needs {dem} periods/week, but eligible teachers [{t_names}] "
                     f"have combined max capacity of only {cap} periods."
                 )
 
@@ -668,11 +854,11 @@ def generate_master_routine(
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         # Provide diagnostic breakdown of tightest teachers/subjects
         tight = []
-        for subj, dem in sorted(subject_demand.items(), key=lambda kv: -kv[1]):
-            elig = teachers_by_subject[subj.lower()]
+        for skey, dem in sorted(subject_demand.items(), key=lambda kv: -kv[1]):
+            elig = teachers_by_subject[skey]
             cap = sum(teachers[tid]["max_periods"] for tid in elig)
             if cap > 0 and dem / cap >= 0.7:
-                tight.append(f"{subj}: demand {dem} vs eligible teacher capacity {cap} ({len(elig)} teachers)")
+                tight.append(f"{subject_display[skey]}: demand {dem} vs eligible teacher capacity {cap} ({len(elig)} teachers)")
         return {
             "status": "infeasible",
             "solver_status": solver.StatusName(status),
@@ -703,8 +889,41 @@ def generate_master_routine(
             teacher_loads[tid] += 1
             class_counts[resolved_classes[cid]["label"]] += 1
 
+    empty_classes = [lbl for lbl, cnt in class_counts.items() if cnt == 0]
+    if not rows_to_insert or empty_classes:
+        return {
+            "status": "error",
+            "error": f"Refusing to overwrite existing routines because class(es) ended up with 0 scheduled periods: {empty_classes}.",
+        }
+
+    used_teacher_ids = sorted({r[4] for r in rows_to_insert})
+    target_class_ids = sorted(resolved_classes.keys())
     with get_conn() as conn:
-        for cid in resolved_classes:
+        c_ph = ",".join("?" * len(target_class_ids))
+        active_cids = {
+            r[0] for r in conn.execute(
+                f"SELECT id FROM classes WHERE id IN ({c_ph}) AND is_active = 1",
+                target_class_ids,
+            ).fetchall()
+        }
+        if len(active_cids) != len(target_class_ids):
+            return {
+                "status": "error",
+                "error": "One or more target classes were archived while solving. Existing routines preserved; please retry.",
+            }
+        t_ph = ",".join("?" * len(used_teacher_ids))
+        active_tids = {
+            r[0] for r in conn.execute(
+                f"SELECT id FROM teachers WHERE id IN ({t_ph}) AND is_active = 1 AND UPPER(designation) != 'ADMIN'",
+                used_teacher_ids,
+            ).fetchall()
+        }
+        if len(active_tids) != len(used_teacher_ids):
+            return {
+                "status": "error",
+                "error": "One or more assigned teachers changed status while solving. Existing routines preserved; please retry.",
+            }
+        for cid in target_class_ids:
             conn.execute("DELETE FROM routines WHERE class_id = ?", (cid,))
         conn.executemany(
             """INSERT INTO routines (class_id, day_of_week, period_no, subject, teacher_id)
@@ -750,7 +969,8 @@ def get_routine(filter_type: str = "class", filter_value: str = "") -> dict:
                 return {"status": "error", "error": f"Class '{fval}' not found. Available: {avail}"}
             rows = conn.execute(
                 """SELECT r.day_of_week, r.period_no, r.subject,
-                          t.name AS teacher_name, t.short_code AS teacher_code, c.room_no
+                          t.name AS teacher_name, t.short_code AS teacher_code,
+                          t.is_active AS teacher_active, c.room_no
                    FROM routines r
                    JOIN teachers t ON r.teacher_id = t.id
                    JOIN classes c ON r.class_id = c.id
@@ -759,8 +979,14 @@ def get_routine(filter_type: str = "class", filter_value: str = "") -> dict:
                 (crow["id"],),
             ).fetchall()
             grid = {d: {} for d in DAYS_ORDER}
+            raw_entries = []
             for r in rows:
-                grid[r["day_of_week"]][f"P{r['period_no']}"] = f"{r['subject']} ({r['teacher_code']})"
+                entry = dict(r)
+                if not r["teacher_active"]:
+                    entry["teacher_name"] = f"{r['teacher_name']} (Archived)"
+                    entry["teacher_code"] = f"{r['teacher_code']} (Archived)"
+                grid[r["day_of_week"]][f"P{r['period_no']}"] = f"{entry['subject']} ({entry['teacher_code']})"
+                raw_entries.append(entry)
             return {
                 "status": "ok",
                 "filter_type": "class",
@@ -768,11 +994,14 @@ def get_routine(filter_type: str = "class", filter_value: str = "") -> dict:
                 "room_no": crow["room_no"],
                 "total_periods": len(rows),
                 "routine": {d: grid[d] for d in DAYS_ORDER if grid[d]},
-                "raw_entries": [dict(r) for r in rows],
+                "raw_entries": raw_entries,
             }
 
         elif ftype == "teacher":
-            trow = _find_teacher_row(conn, fval)
+            try:
+                trow = _find_teacher_row(conn, fval)
+            except ValueError as e:
+                return {"status": "error", "error": str(e)}
             if not trow:
                 avail = [f"{r['name']} ({r['short_code']})" for r in conn.execute("SELECT name, short_code FROM teachers WHERE is_active=1 AND UPPER(designation)!='ADMIN' ORDER BY id").fetchall()]
                 return {"status": "error", "error": f"Teacher '{fval}' not found. Available: {avail}"}
@@ -781,7 +1010,7 @@ def get_routine(filter_type: str = "class", filter_value: str = "") -> dict:
                           c.class_name, c.section, c.room_no
                    FROM routines r
                    JOIN classes c ON r.class_id = c.id
-                   WHERE r.teacher_id = ?
+                   WHERE r.teacher_id = ? AND c.is_active = 1
                    ORDER BY r.period_no""",
                 (trow["id"],),
             ).fetchall()
@@ -805,6 +1034,7 @@ def get_routine(filter_type: str = "class", filter_value: str = "") -> dict:
                    FROM routines r
                    JOIN classes c ON r.class_id = c.id
                    JOIN teachers t ON r.teacher_id = t.id
+                   WHERE c.is_active = 1
                    ORDER BY c.id, r.day_of_week, r.period_no"""
             ).fetchall()
             by_class: Dict[str, int] = {}
@@ -835,24 +1065,45 @@ def mark_teacher_absent_and_find_proxies(
     except ValueError as e:
         return {"status": "error", "error": str(e)}
 
-    status_map = {"cl": "CL", "ml": "ML", "duty": "Duty", "p": "P", "absent": "CL", "leave": "CL"}
-    norm_status = status_map.get(str(leave_status or "CL").strip().lower(), "CL")
-    if norm_status == "P":
-        return {"status": "error", "error": "leave_status must be one of CL, ML, or Duty to find proxies."}
+    status_map = {"cl": "CL", "ml": "ML", "duty": "Duty"}
+    raw_ls = str(leave_status if leave_status is not None else "CL").strip().lower()
+    if raw_ls not in status_map:
+        return {"status": "error", "error": f"Invalid leave_status '{leave_status}'. Must be one of: CL, ML, Duty."}
+    norm_status = status_map[raw_ls]
 
     dt = datetime.date.fromisoformat(iso_date)
     day_abbr = dt.strftime("%a")  # Mon, Tue, ..., Sun
 
     with get_conn() as conn:
-        trow = _find_teacher_row(conn, teacher_name, active_only=True)
+        try:
+            trow = _find_teacher_row(conn, teacher_name, active_only=True, exclude_admin=True)
+        except ValueError as e:
+            return {"status": "error", "error": str(e)}
         if not trow:
-            return {"status": "error", "error": f"Active teacher '{teacher_name}' not found."}
+            return {"status": "error", "error": f"Active teaching staff '{teacher_name}' not found."}
 
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS substitutions (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   date TEXT NOT NULL,
+                   period_no INTEGER NOT NULL,
+                   class_id INTEGER NOT NULL,
+                   absent_teacher_id INTEGER NOT NULL,
+                   proxy_teacher_id INTEGER NOT NULL,
+                   created_at TEXT NOT NULL,
+                   UNIQUE(date, period_no, proxy_teacher_id)
+               )"""
+        )
         conn.execute(
             """INSERT INTO teacher_attendance (date, teacher_id, status)
                VALUES (?, ?, ?)
                ON CONFLICT(date, teacher_id) DO UPDATE SET status = excluded.status""",
             (iso_date, trow["id"], norm_status),
+        )
+        # Clear previous proxy rows for this absent teacher on this date so re-runs stay idempotent
+        conn.execute(
+            "DELETE FROM substitutions WHERE date = ? AND absent_teacher_id = ?",
+            (iso_date, trow["id"]),
         )
         conn.commit()
 
@@ -871,7 +1122,7 @@ def mark_teacher_absent_and_find_proxies(
             """SELECT r.period_no, r.subject, r.class_id, c.class_name, c.section, c.room_no
                FROM routines r
                JOIN classes c ON r.class_id = c.id
-               WHERE r.teacher_id = ? AND r.day_of_week = ?
+               WHERE r.teacher_id = ? AND r.day_of_week = ? AND c.is_active = 1
                ORDER BY r.period_no""",
             (trow["id"], day_abbr),
         ).fetchall()
@@ -908,21 +1159,44 @@ def mark_teacher_absent_and_find_proxies(
             for r in conn.execute("SELECT * FROM teachers WHERE is_active = 1 AND UPPER(designation) != 'ADMIN'").fetchall()
         }
 
-        # Busy map on this day: period_no -> set(teacher_id)
+        # Busy map on this day: period_no -> set(teacher_id), restricted to active classes
         busy_by_period: Dict[int, set] = {}
         daily_load: Dict[int, int] = {tid: 0 for tid in active_teachers}
-        for r in conn.execute("SELECT teacher_id, period_no FROM routines WHERE day_of_week = ?", (day_abbr,)).fetchall():
+        for r in conn.execute(
+            """SELECT r.teacher_id, r.period_no
+               FROM routines r
+               JOIN classes c ON r.class_id = c.id
+               WHERE r.day_of_week = ? AND c.is_active = 1""",
+            (day_abbr,),
+        ).fetchall():
             busy_by_period.setdefault(r["period_no"], set()).add(r["teacher_id"])
             if r["teacher_id"] in daily_load:
                 daily_load[r["teacher_id"]] += 1
 
+        # Exclude teachers already booked as proxies on this date/period for other absent teachers
+        proxy_load: Dict[int, int] = {tid: 0 for tid in active_teachers}
+        for r in conn.execute(
+            "SELECT period_no, proxy_teacher_id FROM substitutions WHERE date = ?",
+            (iso_date,),
+        ).fetchall():
+            busy_by_period.setdefault(r["period_no"], set()).add(r["proxy_teacher_id"])
+            if r["proxy_teacher_id"] in proxy_load:
+                proxy_load[r["proxy_teacher_id"]] += 1
+
         weekly_load: Dict[int, int] = {tid: 0 for tid in active_teachers}
-        for r in conn.execute("SELECT teacher_id, COUNT(*) AS cnt FROM routines GROUP BY teacher_id").fetchall():
+        for r in conn.execute(
+            """SELECT r.teacher_id, COUNT(*) AS cnt
+               FROM routines r
+               JOIN classes c ON r.class_id = c.id
+               WHERE c.is_active = 1
+               GROUP BY r.teacher_id"""
+        ).fetchall():
             if r["teacher_id"] in weekly_load:
                 weekly_load[r["teacher_id"]] = r["cnt"]
 
-        proxy_load: Dict[int, int] = {tid: 0 for tid in active_teachers}
         substitutions = []
+        new_sub_rows = []
+        created_ts = now_ist().isoformat()
 
         for ap in absent_periods:
             pno = ap["period_no"]
@@ -946,13 +1220,14 @@ def mark_teacher_absent_and_find_proxies(
                 chosen = free_candidates[0]
                 proxy_load[chosen["id"]] += 1
                 busy_by_period.setdefault(pno, set()).add(chosen["id"])
+                new_sub_rows.append((iso_date, pno, ap["class_id"], trow["id"], chosen["id"], created_ts))
                 same_subj = subj.lower() in chosen["subjects"]
                 reason = "Same subject + free" if same_subj else "Free teacher (lowest daily load)"
                 backups = [f"{c['name']} ({c['short_code']})" for c in free_candidates[1:4]]
                 substitutions.append({
                     "period_no": pno,
                     "class": f"{ap['class_name']}-{ap['section']}",
-                    "room_no": ap["room_no"],
+                    "room_no": ap["room_no"] or "",
                     "subject": subj,
                     "assigned_proxy": f"{chosen['name']} ({chosen['short_code']})",
                     "proxy_code": chosen["short_code"],
@@ -964,7 +1239,7 @@ def mark_teacher_absent_and_find_proxies(
                 substitutions.append({
                     "period_no": pno,
                     "class": f"{ap['class_name']}-{ap['section']}",
-                    "room_no": ap["room_no"],
+                    "room_no": ap["room_no"] or "",
                     "subject": subj,
                     "assigned_proxy": "UNASSIGNED — No free teacher available",
                     "proxy_code": "N/A",
@@ -972,8 +1247,18 @@ def mark_teacher_absent_and_find_proxies(
                     "backup_free_teachers": [],
                 })
 
+        if new_sub_rows:
+            conn.executemany(
+                """INSERT INTO substitutions
+                   (date, period_no, class_id, absent_teacher_id, proxy_teacher_id, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                new_sub_rows,
+            )
+            conn.commit()
+
     # Generate printable Substitution Slip PDF automatically if WeasyPrint available
     pdf_path = ""
+    pdf_error = ""
     try:
         slip_res = export_substitution_slip_pdf(
             absent_teacher=f"{trow['name']} ({trow['short_code']})",
@@ -985,8 +1270,10 @@ def mark_teacher_absent_and_find_proxies(
         )
         if slip_res.get("status") == "ok":
             pdf_path = slip_res["pdf_path"]
-    except Exception:
-        pass
+        else:
+            pdf_error = str(slip_res.get("error") or "Substitution slip PDF generation failed.")
+    except Exception as exc:
+        pdf_error = f"{type(exc).__name__}: {exc}"
 
     result = {
         "status": "ok",
@@ -1001,6 +1288,8 @@ def mark_teacher_absent_and_find_proxies(
     if pdf_path:
         result["pdf_path"] = pdf_path
         result["substitution_slip_pdf"] = Path(pdf_path).name
+    if pdf_error:
+        result["pdf_error"] = pdf_error
     return result
 
 # ==============================================================================
@@ -1021,24 +1310,71 @@ def create_exam_schedule(exam_name: str, schedule_list: List[Dict[str, Any]]) ->
             if not isinstance(item, dict):
                 errors.append(f"Row {idx}: Expected an object with class_name, subject, and exam_date.")
                 continue
-            cname = item.get("class_name", "")
-            sec = item.get("section", "")
+            cname = str(item.get("class_name") or "").strip()
+            sec = str(item.get("section") or "").strip()
             crow = _find_class_row(conn, cname, sec)
             if not crow:
                 errors.append(f"Row {idx}: Class '{cname} {sec}' not found.")
                 continue
-            subj = _canonical_subject(item.get("subject", ""))
+            subj = _canonical_subject(str(item.get("subject") or ""))
             if not subj:
                 errors.append(f"Row {idx}: Missing subject.")
                 continue
             try:
-                edate = _validate_date(item.get("exam_date", ""))
+                edate = _validate_date(str(item.get("exam_date") or ""))
             except ValueError as e:
                 errors.append(f"Row {idx}: {e}")
                 continue
-            stime = str(item.get("start_time", "11:00")).strip()
-            etime = str(item.get("end_time", "12:30")).strip()
+            raw_st = item.get("start_time")
+            raw_et = item.get("end_time")
+            stime_in = "11:00" if raw_st is None else str(raw_st).strip()
+            etime_in = "12:30" if raw_et is None else str(raw_et).strip()
+            try:
+                s_min = _parse_time_minutes(stime_in)
+                e_min = _parse_time_minutes(etime_in)
+            except ValueError as e:
+                errors.append(f"Row {idx}: {e}")
+                continue
+            if s_min >= e_min:
+                errors.append(f"Row {idx}: start_time '{stime_in}' must be earlier than end_time '{etime_in}'.")
+                continue
+            stime = _format_minutes_hhmm(s_min)
+            etime = _format_minutes_hhmm(e_min)
             room = str(item.get("room_no") or crow["room_no"] or "Room 101").strip()
+
+            # Check same-class and same-room overlapping exams on the same date
+            same_day_rows = conn.execute(
+                """SELECT e.exam_name, e.class_id, e.subject, e.start_time, e.end_time, e.room_no,
+                          c.class_name, c.section
+                   FROM exams e
+                   JOIN classes c ON e.class_id = c.id
+                   WHERE e.exam_date = ? AND c.is_active = 1
+                     AND NOT (LOWER(e.exam_name) = LOWER(?) AND e.class_id = ? AND LOWER(e.subject) = LOWER(?))""",
+                (edate, exam_name, crow["id"], subj),
+            ).fetchall()
+            conflict_msg = ""
+            for ex in same_day_rows:
+                try:
+                    ex_s = _parse_time_minutes(ex["start_time"])
+                    ex_e = _parse_time_minutes(ex["end_time"])
+                except ValueError:
+                    continue
+                if s_min < ex_e and ex_s < e_min:
+                    if ex["class_id"] == crow["id"]:
+                        conflict_msg = (
+                            f"Row {idx}: Class {crow['class_name']}-{crow['section']} already has "
+                            f"'{ex['exam_name']} - {ex['subject']}' on {edate} ({ex['start_time']}–{ex['end_time']})."
+                        )
+                        break
+                    if str(ex["room_no"] or "").strip().lower() == room.lower():
+                        conflict_msg = (
+                            f"Row {idx}: Room '{room}' is already booked on {edate} "
+                            f"({ex['start_time']}–{ex['end_time']}) for {ex['class_name']}-{ex['section']} ({ex['subject']})."
+                        )
+                        break
+            if conflict_msg:
+                errors.append(conflict_msg)
+                continue
 
             conn.execute(
                 """INSERT INTO exams (exam_name, class_id, subject, exam_date, start_time, end_time, room_no)
@@ -1057,8 +1393,14 @@ def create_exam_schedule(exam_name: str, schedule_list: List[Dict[str, Any]]) ->
             })
         conn.commit()
 
+    if saved and errors:
+        st = "partial"
+    elif saved:
+        st = "ok"
+    else:
+        st = "error"
     return {
-        "status": "ok" if saved else "error",
+        "status": st,
         "exam_name": exam_name,
         "saved_count": len(saved),
         "schedule": saved,
@@ -1077,16 +1419,30 @@ def allot_invigilators(
     """
     exam_name = str(exam_name or "").strip()
     try:
-        teachers_per_room = max(1, min(5, int(teachers_per_room)))
-    except (TypeError, ValueError):
+        teachers_per_room = _parse_strict_int(teachers_per_room, 1, 5)
+    except ValueError:
         return {"status": "error", "error": "'teachers_per_room' must be an integer between 1 and 5."}
+
+    clean_rooms: Optional[List[str]] = None
+    if rooms_list is not None:
+        if not isinstance(rooms_list, list):
+            return {"status": "error", "error": "'rooms_list' must be a list of room names."}
+        seen_rooms: set = set()
+        clean_rooms = []
+        for rm in rooms_list:
+            rm_str = str(rm if rm is not None else "").strip()
+            if rm_str and rm_str.lower() not in seen_rooms:
+                seen_rooms.add(rm_str.lower())
+                clean_rooms.append(rm_str)
+        if not clean_rooms:
+            return {"status": "error", "error": "'rooms_list' must contain at least one non-empty room name."}
 
     with get_conn() as conn:
         exam_rows = conn.execute(
             """SELECT e.*, c.class_name, c.section
                FROM exams e
                JOIN classes c ON e.class_id = c.id
-               WHERE LOWER(e.exam_name) = LOWER(?)
+               WHERE LOWER(e.exam_name) = LOWER(?) AND c.is_active = 1
                ORDER BY e.exam_date, e.start_time, e.room_no""",
             (exam_name,),
         ).fetchall()
@@ -1115,22 +1471,56 @@ def allot_invigilators(
         placeholders = ",".join("?" * len(exam_ids))
         conn.execute(f"DELETE FROM invigilation WHERE exam_id IN ({placeholders})", exam_ids)
 
-        # Group exams by time slot (exam_date, start_time, end_time)
-        slots: Dict[Tuple[str, str, str], List[sqlite3.Row]] = {}
+        # Cluster exams on the same exam_date by overlapping time intervals (start1 < end2 and start2 < end1)
+        by_date: Dict[str, List[sqlite3.Row]] = {}
         for r in exam_rows:
-            slots.setdefault((r["exam_date"], r["start_time"], r["end_time"]), []).append(r)
+            by_date.setdefault(r["exam_date"], []).append(r)
+
+        clustered_slots: List[Tuple[str, str, str, List[sqlite3.Row]]] = []
+        for edate in sorted(by_date.keys()):
+            parsed_items: List[Tuple[int, int, sqlite3.Row]] = []
+            unparsed_buckets: Dict[Tuple[str, str], List[sqlite3.Row]] = {}
+            for er in by_date[edate]:
+                try:
+                    sm = _parse_time_minutes(er["start_time"])
+                    em = _parse_time_minutes(er["end_time"])
+                    if sm >= em:
+                        raise ValueError("inverted time range")
+                    parsed_items.append((sm, em, er))
+                except ValueError:
+                    unparsed_buckets.setdefault((er["start_time"], er["end_time"]), []).append(er)
+
+            parsed_items.sort(key=lambda tup: (tup[0], tup[1], str(tup[2]["room_no"] or "")))
+            cur_cluster: List[sqlite3.Row] = []
+            cur_start = -1
+            cur_end = -1
+            for sm, em, er in parsed_items:
+                if cur_cluster and sm < cur_end:
+                    cur_cluster.append(er)
+                    cur_end = max(cur_end, em)
+                else:
+                    if cur_cluster:
+                        clustered_slots.append((edate, _format_minutes_hhmm(cur_start), _format_minutes_hhmm(cur_end), cur_cluster))
+                    cur_cluster = [er]
+                    cur_start, cur_end = sm, em
+            if cur_cluster:
+                clustered_slots.append((edate, _format_minutes_hhmm(cur_start), _format_minutes_hhmm(cur_end), cur_cluster))
+            for (st_raw, et_raw), u_rows in sorted(unparsed_buckets.items()):
+                clustered_slots.append((edate, st_raw, et_raw, u_rows))
 
         duty_counts: Dict[int, int] = {tid: 0 for tid in teachers}
         same_subj_fallbacks = 0
         shortage_warnings = []
+        photo_check_error = ""
         try:
             _drive_photos_cache = get_active_store().list_photos()
-        except Exception:
+        except Exception as e:
             _drive_photos_cache = set()
+            photo_check_error = f"{type(e).__name__}: {e}"
         roster_output = []
         insert_rows = []
 
-        for slot_idx, ((edate, stime, etime), slot_exams) in enumerate(sorted(slots.items())):
+        for slot_idx, (edate, stime, etime, slot_exams) in enumerate(clustered_slots):
             absent_ids = {
                 r["teacher_id"]
                 for r in conn.execute(
@@ -1140,19 +1530,22 @@ def allot_invigilators(
             }
             assigned_in_slot = set()
 
-            # Map room -> exam row(s)
-            room_to_exam: Dict[str, sqlite3.Row] = {}
+            # Map room -> list[exam_row] so shared rooms preserve all exams & subjects
+            room_to_exams: Dict[str, List[sqlite3.Row]] = {}
             for er in slot_exams:
-                room_to_exam[er["room_no"]] = er
+                room_key = str(er["room_no"] or "").strip() or "Unassigned"
+                room_to_exams.setdefault(room_key, []).append(er)
 
-            target_rooms = rooms_list if rooms_list else list(room_to_exam.keys())
+            target_rooms = clean_rooms if clean_rooms is not None else list(room_to_exams.keys())
             for r_idx, room in enumerate(target_rooms):
-                # Anchor exam_id for invigilation FK
-                er = room_to_exam.get(room, slot_exams[0])
-                exam_subj = er["subject"].lower()
+                room_exams = room_to_exams.get(room, [slot_exams[0]])
+                er = room_exams[0]
+                exam_subjs = {e["subject"].lower() for e in room_exams}
+                classes_label = ", ".join(dict.fromkeys(f"{e['class_name']}-{e['section']}" for e in room_exams))
+                subjects_label = ", ".join(dict.fromkeys(e["subject"] for e in room_exams))
 
                 picked = []
-                for seat in range(teachers_per_room):
+                for _seat in range(teachers_per_room):
                     candidates = [
                         t for tid, t in teachers.items()
                         if tid not in absent_ids and tid not in assigned_in_slot
@@ -1162,16 +1555,17 @@ def allot_invigilators(
                             f"{edate} {stime}–{etime} {room}: needed {teachers_per_room}, assigned only {len(picked)}."
                         )
                         break
-                    # Sort: avoid own subject first, then fewest total duties, then round-robin rotation
+                    # Sort: avoid teaching ANY subject in that (possibly shared) room, then fewest duties, then rotation
                     candidates.sort(
                         key=lambda t: (
-                            1 if exam_subj in t["subjects"] else 0,
+                            1 if (exam_subjs & t["subjects"]) else 0,
                             duty_counts[t["id"]],
                             (t["id"] + slot_idx + r_idx) % max(len(teachers), 1),
                         )
                     )
                     chosen = candidates[0]
-                    if exam_subj in chosen["subjects"]:
+                    is_own_subj = bool(exam_subjs & chosen["subjects"])
+                    if is_own_subj:
                         same_subj_fallbacks += 1
                     assigned_in_slot.add(chosen["id"])
                     duty_counts[chosen["id"]] += 1
@@ -1181,24 +1575,28 @@ def allot_invigilators(
                         "exam_date": edate,
                         "time": f"{stime}–{etime}",
                         "room_no": room,
-                        "class": f"{er['class_name']}-{er['section']}",
-                        "subject": er["subject"],
+                        "class": classes_label,
+                        "subject": subjects_label,
                         "invigilator": f"{chosen['name']} ({chosen['short_code']})",
                         "designation": chosen["designation"],
                         "photo_uploaded": bool(chosen["photo_path"] and Path(str(chosen["photo_path"]).replace("drive:", "")).name in _drive_photos_cache),
-                        "own_subject_warning": exam_subj in chosen["subjects"],
+                        "own_subject_warning": is_own_subj,
                     })
 
-        conn.executemany(
-            "INSERT OR IGNORE INTO invigilation (exam_id, room_no, teacher_id) VALUES (?, ?, ?)",
-            insert_rows,
-        )
+        inserted_count = 0
+        for row_vals in insert_rows:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO invigilation (exam_id, room_no, teacher_id) VALUES (?, ?, ?)",
+                row_vals,
+            )
+            if cur.rowcount and cur.rowcount > 0:
+                inserted_count += cur.rowcount
         conn.commit()
 
-    return {
+    result = {
         "status": "ok",
         "exam_name": exam_name,
-        "total_duties_assigned": len(insert_rows),
+        "total_duties_assigned": inserted_count,
         "teachers_per_room": teachers_per_room,
         "own_subject_fallbacks": same_subj_fallbacks,
         "shortage_warnings": shortage_warnings,
@@ -1208,6 +1606,9 @@ def allot_invigilators(
         },
         "roster": roster_output,
     }
+    if photo_check_error:
+        result["photo_check_error"] = photo_check_error
+    return result
 
 # ==============================================================================
 # MODULE E: ATTENDANCE MANAGEMENT & ANALYTICS
@@ -1215,14 +1616,40 @@ def allot_invigilators(
 def _parse_rolls_list(rolls: Union[List[Any], str, None]) -> List[int]:
     if rolls is None:
         return []
+    if isinstance(rolls, bool):
+        raise ValueError("Roll numbers cannot be boolean values.")
     if isinstance(rolls, (list, tuple, set)):
-        raw = [str(x).strip() for x in rolls]
+        raw_items: List[Any] = list(rolls)
+    elif isinstance(rolls, str):
+        stripped = rolls.strip()
+        if not stripped:
+            return []
+        raw_items = [x.strip() for x in re.split(r"[,;\s]+", stripped) if x.strip()]
     else:
-        raw = [x.strip() for x in re.split(r"[,;\s]+", str(rolls)) if x.strip()]
-    out = []
-    for item in raw:
-        if item.isdigit():
+        raise ValueError(f"Invalid roll list value '{rolls}'. Provide a list of positive integer roll numbers.")
+
+    out: List[int] = []
+    for item in raw_items:
+        if isinstance(item, bool):
+            raise ValueError("Roll numbers cannot be boolean values.")
+        if isinstance(item, int):
+            if item <= 0:
+                raise ValueError(f"Invalid roll number {item}. Roll numbers must be positive integers.")
+            out.append(item)
+        elif isinstance(item, float):
+            if not math.isfinite(item) or not item.is_integer() or int(item) <= 0:
+                raise ValueError(f"Invalid roll number {item}. Fractional or non-positive numbers are not allowed.")
             out.append(int(item))
+        elif isinstance(item, str):
+            s = item.strip()
+            if not (s and s.isascii() and s.isdigit()):
+                raise ValueError(f"Invalid roll number '{item}'. Use ASCII positive integers.")
+            val = int(s)
+            if val <= 0:
+                raise ValueError(f"Invalid roll number '{item}'. Roll numbers must be positive integers.")
+            out.append(val)
+        else:
+            raise ValueError(f"Invalid roll number '{item}'. Use positive integers.")
     return out
 
 def record_student_attendance(
@@ -1238,8 +1665,11 @@ def record_student_attendance(
     except ValueError as e:
         return {"status": "error", "error": str(e)}
 
-    absent_set = set(_parse_rolls_list(absent_rolls))
-    late_set = set(_parse_rolls_list(late_rolls)) - absent_set
+    try:
+        absent_set = set(_parse_rolls_list(absent_rolls))
+        late_set = set(_parse_rolls_list(late_rolls)) - absent_set
+    except ValueError as e:
+        return {"status": "error", "error": str(e)}
 
     with get_conn() as conn:
         crow = _find_class_row(conn, class_name, section)
@@ -1307,6 +1737,8 @@ def get_attendance_report(
             start_iso = _validate_date(start_date)
         except ValueError as e:
             return {"status": "error", "error": str(e)}
+    if start_iso > end_iso:
+        return {"status": "error", "error": f"start_date ({start_iso}) cannot be after end_date ({end_iso})."}
 
     with get_conn() as conn:
         crow = _find_class_row(conn, class_name, section)
@@ -1334,10 +1766,13 @@ def get_attendance_report(
             "status": "ok",
             "class": f"{crow['class_name']}-{crow['section']}",
             "period": f"{start_iso} to {end_iso}",
-            "message": "No attendance records logged in this date range.",
-            "students": [],
+            "total_working_days_recorded": 0,
+            "class_average_pct": 0.0,
+            "chronic_absentees_count": 0,
             "chronic_absentees": [],
             "chronic_absentees_below_75pct": [],
+            "students": [],
+            "message": "No attendance records logged in this date range.",
         }
 
     valid_att["guardian_phone"] = valid_att["guardian_phone"].fillna("")
@@ -1376,6 +1811,7 @@ def get_attendance_report(
         "total_working_days_recorded": int(valid_att["date"].nunique()),
         "class_average_pct": class_avg,
         "chronic_absentees_count": len(chronic),
+        "chronic_absentees": chronic,
         "chronic_absentees_below_75pct": chronic,
         "students": records,
     }
@@ -1438,13 +1874,28 @@ def record_marks(
             (crow["id"],),
         ).fetchall()
         by_roll = {str(s["roll_no"]): s for s in students}
-        by_name = {s["name"].lower(): s for s in students}
+        name_counts: Dict[str, int] = {}
+        by_name: Dict[str, sqlite3.Row] = {}
+        for s in students:
+            nl = s["name"].strip().lower()
+            name_counts[nl] = name_counts.get(nl, 0) + 1
+            by_name[nl] = s
+        dup_names = {nl for nl, cnt in name_counts.items() if cnt > 1}
 
         saved = 0
         errors = []
         for key, val in marks_dict.items():
             k = str(key).strip()
-            srow = by_roll.get(k) or by_name.get(k.lower())
+            srow = by_roll.get(k)
+            if srow is None:
+                kl = k.lower()
+                if kl in dup_names:
+                    errors.append(
+                        f"Ambiguous student name '{key}' matches {name_counts[kl]} students in "
+                        f"{crow['class_name']}-{crow['section']}; use roll_no instead."
+                    )
+                    continue
+                srow = by_name.get(kl)
             if not srow:
                 errors.append(f"Student '{key}' not found in {crow['class_name']}-{crow['section']}.")
                 continue
@@ -1468,9 +1919,28 @@ def record_marks(
             )
             saved += 1
         conn.commit()
+        existing_fms = [
+            float(r[0]) for r in conn.execute(
+                "SELECT DISTINCT full_marks FROM marks WHERE exam_id = ?",
+                (erow["id"],),
+            ).fetchall()
+        ]
 
-    return {
-        "status": "ok" if saved > 0 else "error",
+    warnings = []
+    if len({round(fm, 4) for fm in existing_fms}) > 1:
+        warnings.append(
+            f"Mixed full_marks detected for '{exam_name}' ({crow['class_name']}-{crow['section']}, {norm_subj}): "
+            f"{sorted({round(fm, 2) for fm in existing_fms})}."
+        )
+
+    if saved > 0 and errors:
+        st = "partial"
+    elif saved > 0:
+        st = "ok"
+    else:
+        st = "error"
+    res = {
+        "status": st,
         "exam_name": exam_name,
         "class": f"{crow['class_name']}-{crow['section']}",
         "subject": norm_subj,
@@ -1478,6 +1948,9 @@ def record_marks(
         "marks_saved": saved,
         "errors": errors,
     }
+    if warnings:
+        res["warnings"] = warnings
+    return res
 
 def generate_merit_list(exam_name: str, class_name: str, section: str = "") -> dict:
     """Compute exact totals, percentages, WBBSE grades (AA..D), and ranks using Pandas."""
@@ -1497,6 +1970,11 @@ def generate_merit_list(exam_name: str, class_name: str, section: str = "") -> d
             conn,
             params=(exam_name.strip(), crow["id"]),
         )
+        exam_subj_row = conn.execute(
+            "SELECT COUNT(DISTINCT subject) FROM exams WHERE LOWER(exam_name) = LOWER(?) AND class_id = ?",
+            (exam_name.strip(), crow["id"]),
+        ).fetchone()
+        scheduled_subjects = int(exam_subj_row[0] or 0) if exam_subj_row else 0
 
     if df.empty:
         return {
@@ -1517,12 +1995,19 @@ def generate_merit_list(exam_name: str, class_name: str, section: str = "") -> d
         lambda r: round((float(r["total_obtained"]) / float(r["total_full"])) * 100.0, 2) if float(r["total_full"]) > 0 else 0.0,
         axis=1,
     )
-    grouped["rank"] = grouped["total_obtained"].rank(ascending=False, method="min").astype(int)
+    mixed_full = int(grouped["total_full"].nunique()) > 1
+    ranked_by = "percentage" if mixed_full else "total_obtained"
+    grouped["rank"] = grouped[ranked_by].rank(ascending=False, method="min").astype(int)
     grouped = grouped.sort_values(["rank", "roll_no"]).reset_index(drop=True)
 
+    expected_subjects = max(scheduled_subjects, int(grouped["subjects_appeared"].max()))
     merit_list = []
+    incomplete_count = 0
     for _, row in grouped.iterrows():
         grade, remark = _wbbse_grade(float(row["percentage"]))
+        is_incomplete = int(row["subjects_appeared"]) < expected_subjects
+        if is_incomplete:
+            incomplete_count += 1
         merit_list.append({
             "rank": int(row["rank"]),
             "student_id": int(row["student_id"]),
@@ -1530,6 +2015,7 @@ def generate_merit_list(exam_name: str, class_name: str, section: str = "") -> d
             "name": row["name"],
             "banglar_shiksha_id": row["banglar_shiksha_id"] or "",
             "subjects_appeared": int(row["subjects_appeared"]),
+            "incomplete": is_incomplete,
             "total_obtained": round(float(row["total_obtained"]), 2),
             "total_full": round(float(row["total_full"]), 2),
             "percentage": float(row["percentage"]),
@@ -1546,6 +2032,9 @@ def generate_merit_list(exam_name: str, class_name: str, section: str = "") -> d
         "status": "ok",
         "exam_name": exam_name,
         "class": f"{crow['class_name']}-{crow['section']}",
+        "ranked_by": ranked_by,
+        "expected_subjects": expected_subjects,
+        "incomplete_entrants_count": incomplete_count,
         "total_students_ranked": len(merit_list),
         "class_topper": merit_list[0]["name"] if merit_list else "",
         "subject_averages": subj_avg,
@@ -1573,10 +2062,10 @@ def log_mid_day_meal(
         return {"status": "error", "error": str(e)}
 
     try:
-        prim = max(0, int(primary_count))
-        u_prim = max(0, int(upper_primary_count))
-    except (TypeError, ValueError):
-        return {"status": "error", "error": "'primary_count' and 'upper_primary_count' must be whole numbers."}
+        prim = _parse_strict_int(primary_count, 0, 10000)
+        u_prim = _parse_strict_int(upper_primary_count, 0, 10000)
+    except ValueError:
+        return {"status": "error", "error": "'primary_count' and 'upper_primary_count' must be whole numbers between 0 and 10000."}
     menu = str(menu or "").strip()
     if not menu:
         return {"status": "error", "error": "Menu description is required."}
@@ -1616,14 +2105,10 @@ def log_mid_day_meal(
 def get_monthly_mdm_summary(month: int, year: int) -> dict:
     """Return exact monthly WB MDM compliance summary (meals, rice kg, cooking cost)."""
     try:
-        month = int(month)
-        year = int(year)
-    except (TypeError, ValueError):
-        return {"status": "error", "error": "'month' and 'year' must be integers."}
-    if not (1 <= month <= 12):
-        return {"status": "error", "error": "'month' must be between 1 and 12."}
-    if not (2000 <= year <= 2100):
-        return {"status": "error", "error": "'year' must be between 2000 and 2100."}
+        month = _parse_strict_int(month, 1, 12)
+        year = _parse_strict_int(year, 2000, 2100)
+    except ValueError as e:
+        return {"status": "error", "error": str(e)}
     prefix = f"{year:04d}-{month:02d}-%"
 
     with get_conn() as conn:
@@ -1682,6 +2167,8 @@ def update_syllabus_progress(
     chapter_name = str(chapter_name or "").strip()
     if not chapter_name or not norm_subj:
         return {"status": "error", "error": "Both 'subject' and 'chapter_name' are required."}
+    if len(chapter_name) > 200:
+        return {"status": "error", "error": "'chapter_name' exceeds maximum length of 200 characters."}
 
     st_map = {
         "pending": "Pending", "not started": "Pending", "todo": "Pending",
@@ -1697,13 +2184,24 @@ def update_syllabus_progress(
         crow = _find_class_row(conn, class_name, section)
         if not crow:
             return {"status": "error", "error": f"Class '{class_name}-{section}' not found."}
-        conn.execute(
-            """INSERT INTO syllabus_tracker (class_id, subject, chapter_name, status, updated_date)
-               VALUES (?, ?, ?, ?, ?)
-               ON CONFLICT(class_id, subject, chapter_name)
-               DO UPDATE SET status = excluded.status, updated_date = excluded.updated_date""",
-            (crow["id"], norm_subj, chapter_name, norm_status, today_iso),
-        )
+        existing_row = conn.execute(
+            """SELECT id, subject, chapter_name FROM syllabus_tracker
+               WHERE class_id = ? AND LOWER(subject) = LOWER(?) AND LOWER(chapter_name) = LOWER(?)""",
+            (crow["id"], norm_subj, chapter_name),
+        ).fetchone()
+        if existing_row:
+            conn.execute(
+                "UPDATE syllabus_tracker SET status = ?, updated_date = ? WHERE id = ?",
+                (norm_status, today_iso, existing_row["id"]),
+            )
+            norm_subj = existing_row["subject"]
+            chapter_name = existing_row["chapter_name"]
+        else:
+            conn.execute(
+                """INSERT INTO syllabus_tracker (class_id, subject, chapter_name, status, updated_date)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (crow["id"], norm_subj, chapter_name, norm_status, today_iso),
+            )
         conn.commit()
         rows = conn.execute(
             """SELECT chapter_name, status, updated_date FROM syllabus_tracker
@@ -1899,7 +2397,13 @@ def _render_html_to_pdf(html_content: str, output_name: Union[str, Path]) -> dic
             "error": f"WeasyPrint is unavailable in this environment ({e}).",
         }
     def _is_allowed_pdf_url(url: str) -> bool:
-        return str(url or "").strip().lower().startswith("data:image/")
+        s = str(url or "").strip()
+        low = s.lower()
+        if re.match(r"^data:image/(png|jpeg|jpg|webp);base64,", low):
+            return True
+        if low.startswith("data:image/svg+xml;base64,"):
+            return _is_trusted_svg_uri(s)
+        return False
 
     try:
         # WeasyPrint 68+ requires a URLFetcher object (with _fail_on_errors / fetch method)
@@ -1920,21 +2424,30 @@ def _render_html_to_pdf(html_content: str, output_name: Union[str, Path]) -> dic
             from weasyprint import default_url_fetcher
             return default_url_fetcher(url, *args, **kwargs)
 
-    html_obj = HTML(string=html_content, url_fetcher=safe_fetcher)
-    pdf_bytes = html_obj.write_pdf()
-    del html_obj
-    del HTML
-    gc.collect()
-    get_active_store().upload_pdf(fname, pdf_bytes)
-    size_bytes = len(pdf_bytes)
-    del pdf_bytes
-    return {
-        "status": "ok",
-        "pdf_path": fname,
-        "filename": fname,
-        "download_url": f"/api/pdfs/download/{fname}",
-        "size_bytes": size_bytes,
-    }
+    html_obj = None
+    pdf_bytes = None
+    try:
+        html_obj = HTML(string=html_content, url_fetcher=safe_fetcher)
+        pdf_bytes = html_obj.write_pdf()
+        size_bytes = len(pdf_bytes)
+        get_active_store().upload_pdf(fname, pdf_bytes)
+        return {
+            "status": "ok",
+            "pdf_path": fname,
+            "filename": fname,
+            "download_url": f"/api/pdfs/download/{fname}",
+            "size_bytes": size_bytes,
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "error": f"PDF generation/upload failed ({type(e).__name__}): {e}",
+        }
+    finally:
+        html_obj = None
+        pdf_bytes = None
+        del HTML
+        gc.collect()
 
 
 def _get_school_profile() -> dict:
@@ -1953,7 +2466,11 @@ def _get_school_profile() -> dict:
     return {"name": DEFAULT_SCHOOL_NAME, "address": DEFAULT_SCHOOL_ADDRESS, "dise_code": DEFAULT_DISE_CODE, "session": str(now_ist().year)}
 
 def _css_safe(text: str) -> str:
-    return str(text or "").replace("\\", "").replace('"', "'").replace("\n", " ").replace("\r", " ")
+    s = str(text or "")
+    s = re.sub(r"</\s*style", "", s, flags=re.IGNORECASE)
+    s = s.replace("\\", "").replace('"', "'").replace("\n", " ").replace("\r", " ")
+    s = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return s
 
 def _school_header_html(school_name: str, badge_text: str) -> str:
     _prof = _get_school_profile()
@@ -1975,16 +2492,17 @@ def export_routine_pdf(
     school_name: str = "",
 ) -> dict:
     """Generate a formatted Landscape A4 routine PDF for a class or teacher."""
+    ftype = str(filter_type or "").strip().lower()
+    if ftype not in ("class", "teacher"):
+        return {"status": "error", "error": "export_routine_pdf supports filter_type 'class' or 'teacher'."}
     school_name = school_name or _get_school_profile()["name"]
-    data = get_routine(filter_type, filter_value)
+    data = get_routine(ftype, filter_value)
     if data.get("status") != "ok":
         return data
-    if filter_type.strip().lower() not in ("class", "teacher"):
-        return {"status": "error", "error": "export_routine_pdf supports filter_type 'class' or 'teacher'."}
 
     entries = data["raw_entries"]
     if not entries:
-        return {"status": "error", "error": f"No routine entries found for {filter_type} '{filter_value}'. Run generate_master_routine first."}
+        return {"status": "error", "error": f"No routine entries found for {ftype} '{filter_value}'. Run generate_master_routine first."}
 
     max_p = max(r["period_no"] for r in entries)
     active_days = [d for d in DAYS_ORDER if any(r["day_of_week"] == d for r in entries)]
@@ -1992,26 +2510,25 @@ def export_routine_pdf(
 
     # Build HTML table
     th_cols = "".join(f"<th>Period {p}</th>" for p in range(1, max_p + 1))
-    _pdf_photo_cache: Dict[str, Optional[bytes]] = {}
     tbody_rows = []
     for d in active_days:
-        tds = [f"<td style='font-weight:700;text-align:center;background:#e2e8f0;'>{html.escape(d)}</td>"]
+        tds = [f"<td style='font-weight:700;text-align:center;background:#e2e8f0;'>{html.escape(str(d or ''))}</td>"]
         for p in range(1, max_p + 1):
             cell = cell_map.get((d, p))
             if cell:
-                if filter_type.strip().lower() == "class":
+                if ftype == "class":
                     tds.append(
                         f"<td style='text-align:center;'>"
-                        f"<div style='font-weight:700;color:#0f4c5c;'>{html.escape(cell['subject'])}</div>"
-                        f"<div style='font-size:7.6pt;color:#475569;'>{html.escape(cell['teacher_code'])}</div>"
+                        f"<div style='font-weight:700;color:#0f4c5c;'>{html.escape(str(cell.get('subject') or ''))}</div>"
+                        f"<div style='font-size:7.6pt;color:#475569;'>{html.escape(str(cell.get('teacher_code') or ''))}</div>"
                         f"</td>"
                     )
                 else:
                     tds.append(
                         f"<td style='text-align:center;'>"
-                        f"<div style='font-weight:700;color:#0f4c5c;'>{html.escape(cell['class_name'])}-{html.escape(cell['section'])}</div>"
-                        f"<div style='font-size:7.6pt;color:#334155;'>{html.escape(cell['subject'])}</div>"
-                        f"<div style='font-size:7pt;color:#64748b;'>{html.escape(cell['room_no'])}</div>"
+                        f"<div style='font-weight:700;color:#0f4c5c;'>{html.escape(str(cell.get('class_name') or ''))}-{html.escape(str(cell.get('section') or ''))}</div>"
+                        f"<div style='font-size:7.6pt;color:#334155;'>{html.escape(str(cell.get('subject') or ''))}</div>"
+                        f"<div style='font-size:7pt;color:#64748b;'>{html.escape(str(cell.get('room_no') or ''))}</div>"
                         f"</td>"
                     )
             else:
@@ -2019,9 +2536,9 @@ def export_routine_pdf(
         tbody_rows.append("<tr>" + "".join(tds) + "</tr>")
 
     subtitle = (
-        f"Class Routine: {data['title']} (Room: {data.get('room_no', 'N/A')})"
-        if filter_type.strip().lower() == "class"
-        else f"Teacher Routine: {data['title']} ({data.get('designation', '')})"
+        f"Class Routine: {data['title']} (Room: {data.get('room_no') or 'N/A'})"
+        if ftype == "class"
+        else f"Teacher Routine: {data['title']} ({data.get('designation') or ''})"
     )
     css = PDF_COMMON_CSS % {
         "page_size": "A4 landscape",
@@ -2035,7 +2552,7 @@ def export_routine_pdf(
 <body>
     {_school_header_html(school_name, subtitle)}
     <div class="meta-bar">
-        <div class="meta-cell"><strong>Academic Session:</strong> {html.escape(_get_school_profile()['session'])}</div>
+        <div class="meta-cell"><strong>Academic Session:</strong> {html.escape(str(_get_school_profile()['session'] or ''))}</div>
         <div class="meta-cell" style="text-align:center;"><strong>Total Weekly Periods:</strong> {data['total_periods']}</div>
         <div class="meta-cell" style="text-align:right;"><strong>Printed On:</strong> {today_str}</div>
     </div>
@@ -2046,12 +2563,13 @@ def export_routine_pdf(
     <div class="sig-row">
         <div class="sig-box"><div class="sig-line">Routine In-Charge<div class="sig-sub">Academic Committee</div></div></div>
         <div class="sig-box"></div>
-        <div class="sig-box"><div class="sig-line">Headmaster / TIC<div class="sig-sub">{html.escape(school_name)}</div></div></div>
+        <div class="sig-box"><div class="sig-line">Headmaster / TIC<div class="sig-sub">{html.escape(str(school_name or ''))}</div></div></div>
     </div>
 </body></html>"""
 
     ts = now_ist().strftime("%Y%m%d_%H%M%S")
-    fname = f"routine_{_safe_filename(filter_type)}_{_safe_filename(data['title'], 30)}_{ts}.pdf"
+    nonce = secrets.token_hex(3)
+    fname = f"routine_{_safe_filename(ftype)}_{_safe_filename(data['title'], 30)}_{ts}_{nonce}.pdf"
     res = _render_html_to_pdf(html_doc, fname)
     if res["status"] == "ok":
         res["title"] = subtitle
@@ -2073,7 +2591,7 @@ def export_invigilation_roster_pdf(exam_name: str, school_name: str = "", includ
                JOIN teachers t ON i.teacher_id = t.id
                WHERE LOWER(e.exam_name) = LOWER(?)
                ORDER BY e.exam_date, e.start_time, i.room_no, t.short_code""",
-            (exam_name.strip(),),
+            (str(exam_name or "").strip(),),
         ).fetchall()
 
     if not rows:
@@ -2086,15 +2604,15 @@ def export_invigilation_roster_pdf(exam_name: str, school_name: str = "", includ
         tbody_rows.append(
             f"<tr>"
             f"<td style='text-align:center;'>{idx}</td>"
-            f"<td style='text-align:center;'><strong>{html.escape(r['exam_date'])}</strong><br>"
-            f"<span style='font-size:7.6pt;color:#475569;'>{html.escape(r['start_time'])}–{html.escape(r['end_time'])}</span></td>"
-            f"<td style='text-align:center;'><strong>{html.escape(r['room_no'])}</strong><br>"
-            f"<span style='font-size:7.5pt;color:#475569;'>{html.escape(r['class_name'])}-{html.escape(r['section'])}</span></td>"
-            f"<td style='text-align:center;'>{html.escape(r['subject'])}</td>"
-            f"<td style='text-align:center;width:58px;'><img class='photo-thumb' src='{img_uri}' alt='{html.escape(r['short_code'])}'></td>"
-            f"<td><strong>{html.escape(r['teacher_name'])}</strong> ({html.escape(r['short_code'])})<br>"
-            f"<span style='font-size:7.6pt;color:#475569;'>{html.escape(r['designation'])}"
-            f"{(' • ' + html.escape(r['phone'])) if (include_phone and r['phone']) else ''}</span></td>"
+            f"<td style='text-align:center;'><strong>{html.escape(str(r['exam_date'] or ''))}</strong><br>"
+            f"<span style='font-size:7.6pt;color:#475569;'>{html.escape(str(r['start_time'] or ''))}–{html.escape(str(r['end_time'] or ''))}</span></td>"
+            f"<td style='text-align:center;'><strong>{html.escape(str(r['room_no'] or ''))}</strong><br>"
+            f"<span style='font-size:7.5pt;color:#475569;'>{html.escape(str(r['class_name'] or ''))}-{html.escape(str(r['section'] or ''))}</span></td>"
+            f"<td style='text-align:center;'>{html.escape(str(r['subject'] or ''))}</td>"
+            f"<td style='text-align:center;width:58px;'><img class='photo-thumb' src='{img_uri}' alt='{html.escape(str(r['short_code'] or ''))}'></td>"
+            f"<td><strong>{html.escape(str(r['teacher_name'] or ''))}</strong> ({html.escape(str(r['short_code'] or ''))})<br>"
+            f"<span style='font-size:7.6pt;color:#475569;'>{html.escape(str(r['designation'] or ''))}"
+            f"{(' • ' + html.escape(str(r['phone'] or ''))) if (include_phone and r['phone']) else ''}</span></td>"
             f"<td style='width:95px;height:56px;'>&nbsp;</td>"
             f"</tr>"
         )
@@ -2110,7 +2628,7 @@ def export_invigilation_roster_pdf(exam_name: str, school_name: str = "", includ
 <body>
     {_school_header_html(school_name, f"Invigilation Duty Roster — {exam_name}")}
     <div class="meta-bar">
-        <div class="meta-cell"><strong>Examination:</strong> {html.escape(exam_name)}</div>
+        <div class="meta-cell"><strong>Examination:</strong> {html.escape(str(exam_name or ''))}</div>
         <div class="meta-cell" style="text-align:center;"><strong>Total Duties:</strong> {len(rows)}</div>
         <div class="meta-cell" style="text-align:right;"><strong>Date Issued:</strong> {now_ist().strftime('%d %b %Y')}</div>
     </div>
@@ -2134,12 +2652,13 @@ def export_invigilation_roster_pdf(exam_name: str, school_name: str = "", includ
     <div class="sig-row">
         <div class="sig-box"><div class="sig-line">Exam Secretary<div class="sig-sub">Examination Committee</div></div></div>
         <div class="sig-box"></div>
-        <div class="sig-box"><div class="sig-line">Headmaster / Officer-in-Charge<div class="sig-sub">{html.escape(school_name)}</div></div></div>
+        <div class="sig-box"><div class="sig-line">Headmaster / Officer-in-Charge<div class="sig-sub">{html.escape(str(school_name or ''))}</div></div></div>
     </div>
 </body></html>"""
 
     ts = now_ist().strftime("%Y%m%d_%H%M%S")
-    fname = f"invigilation_roster_{_safe_filename(exam_name, 30)}_{ts}.pdf"
+    nonce = secrets.token_hex(3)
+    fname = f"invigilation_roster_{_safe_filename(exam_name, 30)}_{ts}_{nonce}.pdf"
     res = _render_html_to_pdf(html_doc, fname)
     if res["status"] == "ok":
         res["total_duties"] = len(rows)
@@ -2153,15 +2672,28 @@ def export_notice_pdf(
     school_name: str = "",
 ) -> dict:
     """Format an official bilingual (Bengali/English) school circular/notice PDF."""
+    title_str = str(title if title is not None else "")
+    notice_no_str = str(notice_no if notice_no is not None else "")
+    body_str = str(body_text if body_text is not None else "")
+    if len(title_str) > 200:
+        return {"status": "error", "error": "'title' exceeds maximum length of 200 characters."}
+    if len(notice_no_str) > 60:
+        return {"status": "error", "error": "'notice_no' exceeds maximum length of 60 characters."}
+    if len(body_str) > 20000:
+        return {"status": "error", "error": "'body_text' exceeds maximum length of 20,000 characters."}
+    lines = body_str.strip().splitlines()
+    if len(lines) > 300:
+        return {"status": "error", "error": "'body_text' exceeds maximum of 300 lines."}
+
     school_name = school_name or _get_school_profile()["name"]
     try:
         iso_date = _validate_date(date)
         disp_date = datetime.date.fromisoformat(iso_date).strftime("%d/%m/%Y")
-    except ValueError:
-        disp_date = str(date)
+    except ValueError as e:
+        return {"status": "error", "error": str(e)}
 
     paragraphs = []
-    for block in str(body_text or "").strip().splitlines():
+    for block in lines:
         if block.strip():
             paragraphs.append(f"<p style='margin:0 0 10px 0;text-align:justify;font-size:10.8pt;line-height:1.7;'>{html.escape(block)}</p>")
         else:
@@ -2194,10 +2726,10 @@ def export_notice_pdf(
     <div class="letter-frame">
         {_school_header_html(school_name, "OFFICIAL NOTICE / বিজ্ঞপ্তি")}
         <div class="meta-bar" style="background:#ffffff;border:none;border-bottom:1px dashed #94a3b8;padding:4px 0 8px 0;">
-            <div class="meta-cell"><strong>Memo / Notice No.:</strong> {html.escape(str(notice_no))}</div>
+            <div class="meta-cell"><strong>Memo / Notice No.:</strong> {html.escape(notice_no_str)}</div>
             <div class="meta-cell" style="text-align:right;"><strong>Date / তারিখ:</strong> {html.escape(disp_date)}</div>
         </div>
-        <div class="notice-title">{html.escape(str(title))}</div>
+        <div class="notice-title">{html.escape(title_str)}</div>
         <div style="min-height:120mm;">{''.join(paragraphs)}</div>
         <div class="sig-row" style="margin-top:42px;">
             <div class="sig-box" style="text-align:left;">
@@ -2211,22 +2743,30 @@ def export_notice_pdf(
             <div class="sig-box"></div>
             <div class="sig-box">
                 <div style="height:36px;"></div>
-                <div class="sig-line">Headmaster / TIC<div class="sig-sub">{html.escape(school_name)}<br>Signature &amp; School Seal</div></div>
+                <div class="sig-line">Headmaster / TIC<div class="sig-sub">{html.escape(str(school_name or ''))}<br>Signature &amp; School Seal</div></div>
             </div>
         </div>
     </div>
 </body></html>"""
 
     ts = now_ist().strftime("%Y%m%d_%H%M%S")
-    fname = f"notice_{_safe_filename(notice_no or title, 28)}_{ts}.pdf"
+    nonce = secrets.token_hex(3)
+    fname = f"notice_{_safe_filename(notice_no_str or title_str, 28)}_{ts}_{nonce}.pdf"
     res = _render_html_to_pdf(html_doc, fname)
     if res["status"] == "ok":
-        res["notice_no"] = notice_no
-        res["title"] = title
+        res["notice_no"] = notice_no_str
+        res["title"] = title_str
     return res
 
 def export_report_card_pdf(student_id: int, exam_name: str, school_name: str = "") -> dict:
     """Generate an individual WBBSE-style Progress Report Card PDF for a student."""
+    try:
+        sid = _parse_strict_int(student_id, 1)
+    except ValueError as e:
+        return {"status": "error", "error": f"Invalid student_id: {e}"}
+    exam_name = str(exam_name or "").strip()
+    if not exam_name:
+        return {"status": "error", "error": "'exam_name' is required."}
     school_name = school_name or _get_school_profile()["name"]
     with get_conn() as conn:
         srow = conn.execute(
@@ -2236,10 +2776,10 @@ def export_report_card_pdf(student_id: int, exam_name: str, school_name: str = "
                JOIN classes c ON s.class_id = c.id
                LEFT JOIN teachers t ON c.class_teacher_id = t.id
                WHERE s.id = ? AND s.is_active = 1""",
-            (int(student_id),),
+            (sid,),
         ).fetchone()
         if not srow:
-            return {"status": "error", "error": f"Student ID {student_id} not found."}
+            return {"status": "error", "error": f"Student ID {sid} not found."}
 
         mark_rows = conn.execute(
             """SELECT e.subject, e.exam_date, m.marks_obtained, m.full_marks
@@ -2247,23 +2787,23 @@ def export_report_card_pdf(student_id: int, exam_name: str, school_name: str = "
                JOIN exams e ON m.exam_id = e.id
                WHERE m.student_id = ? AND LOWER(e.exam_name) = LOWER(?)
                ORDER BY e.subject""",
-            (int(student_id), exam_name.strip()),
+            (sid, exam_name),
         ).fetchall()
         if not mark_rows:
             return {
                 "status": "error",
-                "error": f"No marks found for {srow['name']} (ID {student_id}) in exam '{exam_name}'.",
+                "error": f"No marks found for {srow['name']} (ID {sid}) in exam '{exam_name}'.",
             }
 
         att_row = conn.execute(
             """SELECT COUNT(*) AS total,
                       SUM(CASE WHEN status IN ('P', 'L') THEN 1 ELSE 0 END) AS present
                FROM attendance WHERE student_id = ?""",
-            (int(student_id),),
+            (sid,),
         ).fetchone()
 
     merit = generate_merit_list(exam_name, srow["class_name"], srow["section"])
-    rank_info = next((m for m in merit.get("merit_list", []) if m["student_id"] == int(student_id)), None)
+    rank_info = next((m for m in merit.get("merit_list", []) if m["student_id"] == sid), None)
     rank_str = f"{rank_info['rank']} / {merit['total_students_ranked']}" if rank_info else "N/A"
 
     total_obt = sum(float(r["marks_obtained"]) for r in mark_rows)
@@ -2283,12 +2823,12 @@ def export_report_card_pdf(student_id: int, exam_name: str, school_name: str = "
         g, rem = _wbbse_grade(pct)
         tbody.append(
             f"<tr>"
-            f"<td><strong>{html.escape(r['subject'])}</strong></td>"
+            f"<td><strong>{html.escape(str(r['subject'] or ''))}</strong></td>"
             f"<td style='text-align:center;'>{m_full:g}</td>"
             f"<td style='text-align:center;font-weight:700;'>{m_obt:g}</td>"
             f"<td style='text-align:center;'>{pct:.1f}%</td>"
-            f"<td style='text-align:center;font-weight:700;color:#0f4c5c;'>{g}</td>"
-            f"<td style='text-align:center;'>{rem}</td>"
+            f"<td style='text-align:center;font-weight:700;color:#0f4c5c;'>{html.escape(g)}</td>"
+            f"<td style='text-align:center;'>{html.escape(rem)}</td>"
             f"</tr>"
         )
 
@@ -2313,19 +2853,19 @@ def export_report_card_pdf(student_id: int, exam_name: str, school_name: str = "
         <table class="data" style="margin-bottom:14px;">
             <tr>
                 <td style="width:20%;"><strong>Student Name</strong></td>
-                <td style="width:35%;font-weight:700;">{html.escape(srow['name'])}</td>
+                <td style="width:35%;font-weight:700;">{html.escape(str(srow['name'] or ''))}</td>
                 <td style="width:20%;"><strong>Class &amp; Section</strong></td>
-                <td style="width:25%;">{html.escape(srow['class_name'])}-{html.escape(srow['section'])}</td>
+                <td style="width:25%;">{html.escape(str(srow['class_name'] or ''))}-{html.escape(str(srow['section'] or ''))}</td>
             </tr>
             <tr>
                 <td><strong>Roll Number</strong></td>
                 <td>{srow['roll_no']}</td>
                 <td><strong>Banglar Shiksha ID</strong></td>
-                <td>{html.escape(srow['banglar_shiksha_id'] or 'N/A')}</td>
+                <td>{html.escape(str(srow['banglar_shiksha_id'] or 'N/A'))}</td>
             </tr>
             <tr>
                 <td><strong>Class Teacher</strong></td>
-                <td>{html.escape(srow['class_teacher_name'] or 'N/A')}</td>
+                <td>{html.escape(str(srow['class_teacher_name'] or 'N/A'))}</td>
                 <td><strong>Attendance</strong></td>
                 <td>{html.escape(att_pct)}</td>
             </tr>
@@ -2348,16 +2888,16 @@ def export_report_card_pdf(student_id: int, exam_name: str, school_name: str = "
                     <td style="text-align:center;">{total_full:g}</td>
                     <td style="text-align:center;">{total_obt:g}</td>
                     <td style="text-align:center;">{overall_pct:.2f}%</td>
-                    <td style="text-align:center;color:#0f4c5c;">{overall_grade}</td>
-                    <td style="text-align:center;">{overall_remark}</td>
+                    <td style="text-align:center;color:#0f4c5c;">{html.escape(overall_grade)}</td>
+                    <td style="text-align:center;">{html.escape(overall_remark)}</td>
                 </tr>
             </tbody>
         </table>
         <div class="kpi-strip">
             <div class="kpi"><div class="val">{total_obt:g} / {total_full:g}</div><div class="lbl">Total Score</div></div>
             <div class="kpi"><div class="val">{overall_pct:.2f}%</div><div class="lbl">Percentage</div></div>
-            <div class="kpi"><div class="val">{overall_grade}</div><div class="lbl">Overall Grade</div></div>
-            <div class="kpi"><div class="val">{rank_str}</div><div class="lbl">Class Rank</div></div>
+            <div class="kpi"><div class="val">{html.escape(overall_grade)}</div><div class="lbl">Overall Grade</div></div>
+            <div class="kpi"><div class="val">{html.escape(rank_str)}</div><div class="lbl">Class Rank</div></div>
         </div>
         <div class="scale">
             <strong>WBBSE Grading Scale:</strong> &nbsp;
@@ -2365,15 +2905,16 @@ def export_report_card_pdf(student_id: int, exam_name: str, school_name: str = "
             B+ (45–59): Good &nbsp;|&nbsp; B (35–44): Satisfactory &nbsp;|&nbsp; C (25–34): Marginal &nbsp;|&nbsp; D (&lt;25): Disqualified
         </div>
         <div class="sig-row" style="margin-top:46px;">
-            <div class="sig-box"><div class="sig-line">Class Teacher<div class="sig-sub">{html.escape(srow['class_teacher_name'] or '')}</div></div></div>
-            <div class="sig-box"><div class="sig-line">Guardian's Signature<div class="sig-sub">Phone: {html.escape(srow['guardian_phone'] or 'N/A')}</div></div></div>
+            <div class="sig-box"><div class="sig-line">Class Teacher<div class="sig-sub">{html.escape(str(srow['class_teacher_name'] or ''))}</div></div></div>
+            <div class="sig-box"><div class="sig-line">Guardian's Signature<div class="sig-sub">Phone: {html.escape(str(srow['guardian_phone'] or 'N/A'))}</div></div></div>
             <div class="sig-box"><div class="sig-line">Headmaster / TIC<div class="sig-sub">Signature &amp; Seal</div></div></div>
         </div>
     </div>
 </body></html>"""
 
     ts = now_ist().strftime("%Y%m%d_%H%M%S")
-    fname = f"report_card_{_safe_filename(srow['name'], 24)}_{_safe_filename(exam_name, 20)}_{ts}.pdf"
+    nonce = secrets.token_hex(3)
+    fname = f"report_card_{sid}_{_safe_filename(srow['name'], 24)}_{_safe_filename(exam_name, 20)}_{ts}_{nonce}.pdf"
     res = _render_html_to_pdf(html_doc, fname)
     if res["status"] == "ok":
         res["student"] = srow["name"]
@@ -2395,11 +2936,11 @@ def export_substitution_slip_pdf(
     for s in substitutions:
         tbody.append(
             f"<tr>"
-            f"<td style='text-align:center;font-weight:700;'>P{s['period_no']}</td>"
-            f"<td style='text-align:center;'>{html.escape(s['class'])} ({html.escape(s['room_no'])})</td>"
-            f"<td style='text-align:center;'>{html.escape(s['subject'])}</td>"
-            f"<td><strong>{html.escape(s['assigned_proxy'])}</strong><br>"
-            f"<span style='font-size:7.5pt;color:#475569;'>{html.escape(s['match_reason'])}</span></td>"
+            f"<td style='text-align:center;font-weight:700;'>P{html.escape(str(s.get('period_no') if s.get('period_no') is not None else ''))}</td>"
+            f"<td style='text-align:center;'>{html.escape(str(s.get('class') or ''))} ({html.escape(str(s.get('room_no') or ''))})</td>"
+            f"<td style='text-align:center;'>{html.escape(str(s.get('subject') or ''))}</td>"
+            f"<td><strong>{html.escape(str(s.get('assigned_proxy') or ''))}</strong><br>"
+            f"<span style='font-size:7.5pt;color:#475569;'>{html.escape(str(s.get('match_reason') or ''))}</span></td>"
             f"<td style='width:95px;height:38px;'>&nbsp;</td>"
             f"</tr>"
         )
@@ -2415,8 +2956,8 @@ def export_substitution_slip_pdf(
 <body>
     {_school_header_html(school_name, "Daily Proxy / Substitution Slip")}
     <div class="meta-bar">
-        <div class="meta-cell"><strong>Absent Teacher:</strong> {html.escape(absent_teacher)} ({html.escape(leave_status)})</div>
-        <div class="meta-cell" style="text-align:right;"><strong>Date:</strong> {html.escape(date)} ({html.escape(day_of_week)})</div>
+        <div class="meta-cell"><strong>Absent Teacher:</strong> {html.escape(str(absent_teacher or ''))} ({html.escape(str(leave_status or ''))})</div>
+        <div class="meta-cell" style="text-align:right;"><strong>Date:</strong> {html.escape(str(date or ''))} ({html.escape(str(day_of_week or ''))})</div>
     </div>
     <table class="data">
         <thead>
@@ -2433,12 +2974,13 @@ def export_substitution_slip_pdf(
     <div class="sig-row" style="margin-top:40px;">
         <div class="sig-box"><div class="sig-line">Substitution In-Charge</div></div>
         <div class="sig-box"></div>
-        <div class="sig-box"><div class="sig-line">Headmaster / TIC<div class="sig-sub">{html.escape(school_name)}</div></div></div>
+        <div class="sig-box"><div class="sig-line">Headmaster / TIC<div class="sig-sub">{html.escape(str(school_name or ''))}</div></div></div>
     </div>
 </body></html>"""
 
     ts = now_ist().strftime("%Y%m%d_%H%M%S")
-    fname = f"substitution_slip_{_safe_filename(date, 12)}_{_safe_filename(absent_teacher, 20)}_{ts}.pdf"
+    nonce = secrets.token_hex(3)
+    fname = f"substitution_slip_{_safe_filename(date, 12)}_{_safe_filename(absent_teacher, 20)}_{ts}_{nonce}.pdf"
     return _render_html_to_pdf(html_doc, fname)
 
 def list_students(class_name: str = "", section: str = "") -> dict:

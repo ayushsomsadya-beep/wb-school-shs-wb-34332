@@ -9,7 +9,13 @@
   const ICO_USER = '<span class="ico ico--sm" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg></span>';
   const ICO_CLOCK = '<span class="ico ico--sm" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg></span>';
   const DAYS_GRID = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-  const SUB_COLORS = ['#D4E07D', '#DD7339', '#C4AEF0', '#E0E0D6', '#EEEBE4'];
+  const SUB_COLORS = [
+    { bg: 'var(--chartreuse)', fg: 'var(--soil)' },
+    { bg: 'var(--terracotta)', fg: 'var(--on-terracotta, var(--soil))' },
+    { bg: 'var(--lilac)', fg: 'var(--soil)' },
+    { bg: 'var(--sand)', fg: 'var(--soil)' },
+    { bg: 'var(--paper)', fg: 'var(--soil)' },
+  ];
   const DIARY_TYPES = ['All', 'Homework', 'Classwork', 'Assignment', 'Project', 'General Diary', 'Activity'];
 
   // Clean up any unknown localStorage keys while preserving ONLY allowed persistent keys
@@ -23,12 +29,16 @@
   function readPersist(k) {
     try {
       const v = localStorage.getItem(k);
-      if (v) return v;
+      if (v) {
+        try { sessionStorage.removeItem(k); } catch (_) {}
+        return v;
+      }
     } catch (_) {}
     try {
       const leg = sessionStorage.getItem(k);
       if (leg) {
         try { localStorage.setItem(k, leg); } catch (_) {}
+        try { sessionStorage.removeItem(k); } catch (_) {}
         return leg;
       }
     } catch (_) {}
@@ -43,11 +53,22 @@
     try { sessionStorage.removeItem(k); } catch (_) {}
   }
 
+  // Register root Service Worker so direct /student/ visitors get PWA beforeinstallprompt
+  if ('serviceWorker' in navigator && /^https?:$/i.test(window.location.protocol)) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('../sw.js', { scope: '../', updateViaCache: 'none' }).catch(() => {});
+    });
+  }
+
+  const initialToken = readPersist('wbs_st_token');
   const urlSchool = normalizeCode(new URLSearchParams(window.location.search).get('school') || '');
-  if (urlSchool) writePersist('wbs_st_school', urlSchool);
+  if (urlSchool && !initialToken) writePersist('wbs_st_school', urlSchool);
+
+  let activeChpwClose = null;
+  let drawerKeyBound = false;
 
   const state = {
-    token: readPersist('wbs_st_token'),
+    token: initialToken,
     schoolCode: normalizeCode(readPersist('wbs_st_school')),
     student: null,
     school: null,
@@ -65,6 +86,9 @@
     teachers: [],
     activeTeacherId: null,
     chatMessages: [],
+    chatReqSeq: 0,
+    navReqSeq: 0,
+    bootError: '',
     mdmPhotos: [],
     attendance: null,
     timetable: [],
@@ -85,11 +109,13 @@
     return String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9\-]/g, '').slice(0, 24);
   }
   function clearStudentSessionState() {
+    if (activeChpwClose) activeChpwClose(false);
     revokeBlobUrls();
     state.token = '';
     state.student = null;
     state.school = null;
     state.session = '';
+    state.bootError = '';
     state.activeView = 'diary';
     state.diaryEntries = [];
     state.diarySub = 'All';
@@ -104,6 +130,8 @@
     state.teachers = [];
     state.activeTeacherId = null;
     state.chatMessages = [];
+    state.chatReqSeq++;
+    state.navReqSeq++;
     state.mdmPhotos = [];
     state.attendance = null;
     state.timetable = [];
@@ -144,28 +172,58 @@
     return `<button class="split-cta" data-variant="${variant || 'chartreuse'}" ${attrs || ''}><span class="split-cta__label">${esc(label)}</span><span class="split-cta__circle" aria-hidden="true">${ARROW_SVG}</span></button>`;
   }
 
+  async function fetchWithTimeout(url, fetchOpts = {}, timeoutMs = 30000) {
+    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const t = ac ? setTimeout(() => ac.abort(), timeoutMs) : null;
+    try {
+      return await fetch(url, Object.assign({}, fetchOpts, ac ? { signal: ac.signal } : {}));
+    } catch (ex) {
+      if (ex && ex.name === 'AbortError') {
+        const err = new Error('Request timed out. Please try again.');
+        err.isTimeout = true;
+        throw err;
+      }
+      throw ex;
+    } finally {
+      if (t) clearTimeout(t);
+    }
+  }
+
+  function handleAuthExpired() {
+    clearStudentSessionState();
+    toast('Session ended. Please sign in again.', 'err');
+    render();
+    pollServerWake();
+    const err = new Error('Unauthorized');
+    err.status = 401;
+    return err;
+  }
+
   async function api(path, options = {}) {
-    const headers = Object.assign({ 'Cache-Control': 'no-store' }, options.headers || {});
+    const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 30000;
+    const fetchOpts = Object.assign({}, options);
+    delete fetchOpts.timeoutMs;
+    const headers = Object.assign({}, fetchOpts.headers || {});
     if (state.token) headers.Authorization = `Bearer ${state.token}`;
-    if (options.body && !(options.body instanceof FormData)) headers['Content-Type'] = 'application/json';
+    if (fetchOpts.body && !(fetchOpts.body instanceof FormData)) headers['Content-Type'] = 'application/json';
     const isQuiet = path.startsWith('/api/bridge/status') || path.startsWith('/api/health');
     if (!isQuiet && window.WBLoader) window.WBLoader.show('Loading…');
     let resp;
     try {
-      resp = await fetch(`${BRIDGE_URL}${path}`, Object.assign({ cache: 'no-store' }, options, { headers }));
+      resp = await fetchWithTimeout(`${BRIDGE_URL}${path}`, Object.assign({ cache: 'no-store' }, fetchOpts, { headers }), timeoutMs);
     } finally {
       if (!isQuiet && window.WBLoader) window.WBLoader.hide();
     }
     if (resp.status === 401 && path !== '/api/student/auth/login' && state.token) {
-      clearStudentSessionState();
-      toast('Session ended. Please sign in again.', 'err'); render();
-      throw new Error('Unauthorized');
+      throw handleAuthExpired();
     }
     const ct = resp.headers.get('content-type') || '';
     const data = ct.includes('application/json') ? await resp.json() : await resp.text();
     if (!resp.ok) {
       const msg = (data && (data.detail || data.error)) || `Request failed (${resp.status})`;
-      throw new Error(msg);
+      const err = new Error(msg);
+      err.status = resp.status;
+      throw err;
     }
     return data;
   }
@@ -174,11 +232,16 @@
     if (window.WBLoader) window.WBLoader.show('Downloading…');
     let resp;
     try {
-      resp = await fetch(`${BRIDGE_URL}${path}`, { headers: { Authorization: `Bearer ${state.token}` }, cache: 'no-store' });
+      resp = await fetchWithTimeout(`${BRIDGE_URL}${path}`, { headers: { Authorization: `Bearer ${state.token}` }, cache: 'no-store' }, 30000);
     } finally {
       if (window.WBLoader) window.WBLoader.hide();
     }
-    if (!resp.ok) throw new Error('File unavailable.');
+    if (resp.status === 401 && state.token) throw handleAuthExpired();
+    if (!resp.ok) {
+      const err = new Error('File unavailable.');
+      err.status = resp.status;
+      throw err;
+    }
     const u = URL.createObjectURL(await resp.blob());
     state.blobUrls.push(u);
     return u;
@@ -188,11 +251,16 @@
     if (window.WBLoader) window.WBLoader.show('Downloading…');
     let resp;
     try {
-      resp = await fetch(`${BRIDGE_URL}${path}`, { headers: { Authorization: `Bearer ${state.token}` }, cache: 'no-store' });
+      resp = await fetchWithTimeout(`${BRIDGE_URL}${path}`, { headers: { Authorization: `Bearer ${state.token}` }, cache: 'no-store' }, 30000);
     } finally {
       if (window.WBLoader) window.WBLoader.hide();
     }
-    if (!resp.ok) throw new Error('File unavailable.');
+    if (resp.status === 401 && state.token) throw handleAuthExpired();
+    if (!resp.ok) {
+      const err = new Error('File unavailable.');
+      err.status = resp.status;
+      throw err;
+    }
     const u = URL.createObjectURL(await resp.blob());
     const a = document.createElement('a');
     a.href = u;
@@ -216,14 +284,18 @@
       state.pollTimer = setTimeout(pollServerWake, 15000);
       return;
     }
-    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const t = ac ? setTimeout(() => ac.abort(), 12000) : null;
     try {
-      const resp = await fetch(`${BRIDGE_URL}/api/bridge/status`, { cache: 'no-store', signal: ac ? ac.signal : undefined });
+      const resp = await fetchWithTimeout(`${BRIDGE_URL}/api/bridge/status`, { cache: 'no-store' }, 12000);
       if (resp.ok) {
-        const d = await resp.json();
-        state.serverReady = true;
-        state.wakeStage = 'Server ready — sign in with your School Code, Student ID & Password.';
+        let d = null;
+        try { d = await resp.json(); } catch (_) {}
+        if (d && d.colab_reachable === false) {
+          state.serverReady = false;
+          state.wakeStage = 'Bridge online — starting school backend (usually ~50s after idle)...';
+        } else {
+          state.serverReady = true;
+          state.wakeStage = 'Server ready — sign in with your School Code, Student ID & Password.';
+        }
       } else {
         state.serverReady = false;
         state.wakeStage = `Starting school server (HTTP ${resp.status}, usually ~50s after idle)...`;
@@ -231,8 +303,6 @@
     } catch (_) {
       state.serverReady = false;
       state.wakeStage = 'Starting school server (first open after idle takes ~50s)...';
-    } finally {
-      if (t) clearTimeout(t);
     }
     const slot = document.getElementById('st-wake-slot');
     if (slot) slot.innerHTML = wakePillHtml();
@@ -270,12 +340,49 @@
     if (state.student && state.token) {
       authEl.hidden = true; shellEl.hidden = false;
       renderSidebar(); renderTopbar(); renderMain();
+    } else if (state.token && state.bootError) {
+      shellEl.hidden = true; authEl.hidden = false;
+      renderBootRetry(authEl);
     } else {
       shellEl.hidden = true; authEl.hidden = false;
       renderLogin(authEl);
     }
     if (window.WBThemes) window.WBThemes.syncTriggerButtons();
     if (window.WBPWA) window.WBPWA.syncInstallButtons();
+  }
+
+  function renderBootRetry(el) {
+    el.innerHTML = `
+      <div class="auth-box stack-md">
+        <div class="auth-top-bar">
+          <div class="brand-lockup"><img class="brand-mark" src="../icons/logo-mark.png" alt="The Learners Group logo" /><div class="brand-wordmark">the learners group</div></div>
+          <div class="auth-top-actions">
+            <button type="button" class="btn--theme" data-theme-trigger>Theme</button>
+            <span class="chip chip--lilac">Student &amp; Parent Portal</span>
+          </div>
+        </div>
+        <div id="st-wake-slot" role="status" aria-live="polite">${wakePillHtml()}</div>
+        <div class="surface surface-moss stack-md">
+          <div>
+            <h1 style="font-size:22px;font-weight:600;color:var(--paper);">Reconnecting to school server</h1>
+            <p style="font-size:13px;color:var(--bone-soft);margin-top:4px;">Your session is still saved on this device. Retry once the server finishes starting.</p>
+          </div>
+          <div class="notice-box notice-box--warn" role="alert">${esc(state.bootError)}</div>
+          <div class="row-wrap" style="justify-content:space-between;">
+            <button type="button" id="st-boot-retry" class="btn btn--sm btn--chartreuse">Retry connection</button>
+            <button type="button" id="st-boot-signout" class="btn btn--sm btn--outline">Sign in with another account</button>
+          </div>
+        </div>
+      </div>`;
+    document.getElementById('st-boot-retry').onclick = () => {
+      state.bootError = '';
+      boot();
+    };
+    document.getElementById('st-boot-signout').onclick = () => {
+      clearStudentSessionState();
+      render();
+      pollServerWake();
+    };
   }
 
   function renderLogin(el) {
@@ -317,6 +424,7 @@
         const pw = document.getElementById('st-pw').value || 'learner1234';
         const res = await api('/api/student/auth/login', {
           method: 'POST',
+          timeoutMs: 65000,
           body: JSON.stringify({
             school_code: sc,
             student_uid: document.getElementById('st-uid').value.trim().toUpperCase(),
@@ -355,7 +463,7 @@
         <div style="font-size:12px;color:var(--bone-soft);">Student &amp; Parent Portal</div>
       </div>
       <nav class="sidebar-nav" style="margin-top:18px;">
-        ${items.map(([id, lbl]) => `<button type="button" class="rail-link ${state.activeView === id ? 'is-active' : ''}" data-sview="${id}"><span>${esc(lbl)}</span></button>`).join('')}
+        ${items.map(([id, lbl]) => `<button type="button" class="rail-link ${state.activeView === id ? 'is-active' : ''}" data-sview="${id}"${state.activeView === id ? ' aria-current="page"' : ''}><span>${esc(lbl)}</span></button>`).join('')}
       </nav>
       <div style="margin-top:auto;padding-top:14px;border-top:1px solid var(--hairline);" class="stack-xs">
         <button type="button" class="btn--install" data-install-trigger hidden style="width:100%;">Add to Home Screen</button>
@@ -364,26 +472,49 @@
       </div>`;
     document.querySelectorAll('[data-sview]').forEach((b) => {
       b.onclick = async () => {
-        state.activeView = b.dataset.sview;
-        document.getElementById('st-shell').classList.remove('is-mobile-open');
-        if (state.activeView === 'diary') {
-          try { state.diaryEntries = (await api('/api/student/diary')).entries || []; } catch (_) {}
-        } else if (state.activeView === 'lectures') {
-          try { state.lectures = (await api('/api/student/lectures')).lectures || []; } catch (_) {}
-        } else if (state.activeView === 'chat') {
-          try { state.teachers = (await api('/api/student/teachers')).teachers || []; } catch (_) {}
-          if (!state.activeTeacherId && state.teachers.length) state.activeTeacherId = state.teachers[0].id;
-          if (state.activeTeacherId) await loadChat(state.activeTeacherId);
-        } else if (state.activeView === 'mdm') {
-          try { state.mdmPhotos = (await api('/api/student/mdm-photos')).photos || []; } catch (_) {}
-        } else if (state.activeView === 'attendance') {
-          try { state.attendance = await api('/api/student/attendance'); } catch (_) {}
-        } else if (state.activeView === 'timetable') {
-          try { state.timetable = (await api('/api/student/timetable')).cells || []; } catch (_) {}
-        } else if (state.activeView === 'notices') {
-          try { state.notices = (await api('/api/student/notices')).notices || []; } catch (_) {}
-        }
+        const view = b.dataset.sview;
+        const seq = ++state.navReqSeq;
+        state.activeView = view;
+        setMobileDrawerOpen(false);
         render();
+        try {
+          if (view === 'diary') {
+            const res = await api('/api/student/diary');
+            if (seq !== state.navReqSeq) return;
+            state.diaryEntries = res.entries || [];
+          } else if (view === 'lectures') {
+            const res = await api('/api/student/lectures');
+            if (seq !== state.navReqSeq) return;
+            state.lectures = res.lectures || [];
+          } else if (view === 'chat') {
+            const res = await api('/api/student/teachers');
+            if (seq !== state.navReqSeq) return;
+            state.teachers = res.teachers || [];
+            if (!state.activeTeacherId && state.teachers.length) state.activeTeacherId = state.teachers[0].id;
+            if (state.activeTeacherId) await loadChat(state.activeTeacherId);
+            if (seq !== state.navReqSeq) return;
+          } else if (view === 'mdm') {
+            const res = await api('/api/student/mdm-photos');
+            if (seq !== state.navReqSeq) return;
+            state.mdmPhotos = res.photos || [];
+          } else if (view === 'attendance') {
+            const res = await api('/api/student/attendance');
+            if (seq !== state.navReqSeq) return;
+            state.attendance = res;
+          } else if (view === 'timetable') {
+            const res = await api('/api/student/timetable');
+            if (seq !== state.navReqSeq) return;
+            state.timetable = res.cells || [];
+          } else if (view === 'notices') {
+            const res = await api('/api/student/notices');
+            if (seq !== state.navReqSeq) return;
+            state.notices = res.notices || [];
+          }
+          if (seq === state.navReqSeq && state.token && state.student) render();
+        } catch (ex) {
+          if (seq !== state.navReqSeq) return;
+          if (!ex || ex.status !== 401) toast(ex.message || 'Could not refresh view.', 'err');
+        }
       };
     });
     document.getElementById('st-chpw-btn').onclick = () => openChangePasswordModal();
@@ -395,11 +526,19 @@
     };
   }
 
+  function setMobileDrawerOpen(open) {
+    const shell = document.getElementById('st-shell');
+    if (shell) shell.classList.toggle('is-mobile-open', !!open);
+    const btn = document.getElementById('st-menu-btn');
+    if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
   function renderTopbar() {
     const st = state.student;
+    const isOpen = document.getElementById('st-shell').classList.contains('is-mobile-open');
     document.getElementById('st-topbar').innerHTML = `
       <div class="topbar-left">
-        <button type="button" id="st-menu-btn" class="btn btn--sm btn--outline-dark mobile-menu-btn">Menu</button>
+        <button type="button" id="st-menu-btn" class="btn btn--sm btn--outline-dark mobile-menu-btn" aria-controls="st-sidebar" aria-expanded="${isOpen ? 'true' : 'false'}">Menu</button>
         <div>
           <strong style="font-size:14.5px;color:var(--soil);">${esc((state.school && state.school.name) || 'WB School')}</strong>
           <div style="font-size:11px;color:var(--soil-soft);">Student &amp; Parent Portal · Session ${esc(state.session)}</div>
@@ -412,21 +551,40 @@
           <span><strong>${esc(st.name)}</strong> · ${esc(st.class_name)}-${esc(st.section)} · <span class="mono">${esc(st.student_uid)}</span></span>
         </div>
       </div>`;
-    document.getElementById('st-menu-btn').onclick = () => document.getElementById('st-shell').classList.add('is-mobile-open');
-    document.getElementById('st-scrim').onclick = () => document.getElementById('st-shell').classList.remove('is-mobile-open');
-  }
-
-  function renderFooter() {
-    const f = document.getElementById('st-footer');
-    if (f) f.innerHTML = '';
+    document.getElementById('st-menu-btn').onclick = () => {
+      const shell = document.getElementById('st-shell');
+      setMobileDrawerOpen(!shell.classList.contains('is-mobile-open'));
+    };
+    document.getElementById('st-scrim').onclick = () => setMobileDrawerOpen(false);
+    if (!drawerKeyBound) {
+      drawerKeyBound = true;
+      document.addEventListener('keydown', (ev) => {
+        if (ev.key !== 'Escape') return;
+        const shell = document.getElementById('st-shell');
+        if (shell && shell.classList.contains('is-mobile-open')) {
+          setMobileDrawerOpen(false);
+          const mb = document.getElementById('st-menu-btn');
+          if (mb && typeof mb.focus === 'function') mb.focus();
+        }
+      });
+    }
   }
 
   async function loadChat(tid) {
-    state.activeTeacherId = Number(tid);
+    const reqId = Number(tid);
+    const seq = ++state.chatReqSeq;
+    state.activeTeacherId = reqId;
     try {
-      const res = await api(`/api/student/chats/${tid}`);
+      const res = await api(`/api/student/chats/${reqId}`);
+      if (seq !== state.chatReqSeq || state.activeTeacherId !== reqId) return false;
       state.chatMessages = res.messages || [];
-    } catch (ex) { toast(ex.message, 'err'); state.chatMessages = []; }
+      return true;
+    } catch (ex) {
+      if (seq !== state.chatReqSeq || state.activeTeacherId !== reqId) return false;
+      if (!ex || ex.status !== 401) toast(ex.message, 'err');
+      state.chatMessages = [];
+      return true;
+    }
   }
 
   function renderMain() {
@@ -457,9 +615,9 @@
       const html = dates.length ? dates.map((dt) => `
           <div class="stack-xs">
             <div class="diary-date-hdr">${esc(formatDateHeading(dt))} · ${grouped[dt].length} item${grouped[dt].length === 1 ? '' : 's'}</div>
-            ${grouped[dt].map((e) => `
+            ${grouped[dt].map((e) => { const sc = subColor(e.subject); return `
               <article class="diary-card">
-                <div class="diary-badge" style="background:${subColor(e.subject)};color:var(--soil);">${esc(initials(e.subject))}</div>
+                <div class="diary-badge" style="background:${sc.bg};color:${sc.fg};">${esc(initials(e.subject))}</div>
                 <div class="diary-card-body">
                   <div class="row-wrap">
                     <strong style="font-size:15.5px;">${esc(e.subject)}</strong>
@@ -475,7 +633,7 @@
                     <span class="diary-meta-item mono">${ICO_CLOCK} ${esc((e.created_at_ist || '').slice(11, 16))} IST</span>
                   </div>
                 </div>
-              </article>`).join('')}
+              </article>`; }).join('')}
           </div>`).join('') : `<div class="surface surface-sand" style="text-align:center;color:var(--soil-soft);">No diary entries match your filter yet.</div>`;
       return { count: filtered.length, html };
     };
@@ -500,7 +658,7 @@
             <span id="d-count" class="chip chip--chartreuse tabular">${init.count} ${init.count === 1 ? 'entry' : 'entries'}</span>
           </div>
           <div class="pill-strip">
-            ${subjects.map((s) => `<button type="button" class="filter-pill ${state.diarySub === s ? 'is-active' : ''}" data-dsub="${esc(s)}">${s !== 'All' ? `<span class="sub-dot" style="background:${subColor(s)};"></span>` : ''}${esc(s)}</button>`).join('')}
+            ${subjects.map((s) => `<button type="button" class="filter-pill ${state.diarySub === s ? 'is-active' : ''}" data-dsub="${esc(s)}">${s !== 'All' ? `<span class="sub-dot" style="background:${subColor(s).bg};"></span>` : ''}${esc(s)}</button>`).join('')}
           </div>
           <div class="row-between" style="flex-wrap:wrap;gap:10px;">
             <div class="pill-strip">
@@ -572,10 +730,16 @@
       </div>`;
 
     main.querySelectorAll('[data-tid]').forEach((b) => {
-      b.onclick = async () => { await loadChat(b.dataset.tid); renderChat(main); };
+      b.onclick = async () => {
+        const isCurrent = await loadChat(b.dataset.tid);
+        if (isCurrent && state.activeView === 'chat') renderChat(main);
+      };
     });
     const refBtn = document.getElementById('st-chat-ref');
-    if (refBtn) refBtn.onclick = async () => { await loadChat(activeTeacher.id); renderChat(main); };
+    if (refBtn) refBtn.onclick = async () => {
+      const isCurrent = await loadChat(activeTeacher.id);
+      if (isCurrent && state.activeView === 'chat') renderChat(main);
+    };
     const stream = document.getElementById('st-chat-stream');
     if (stream) stream.scrollTop = stream.scrollHeight;
     const cf = document.getElementById('st-chat-form');
@@ -586,13 +750,21 @@
       const inp = document.getElementById('st-chat-inp');
       const txt = inp.value.trim();
       if (!txt) return;
+      const sentTid = activeTeacher.id;
       if (btn) btn.disabled = true;
       try {
-        await api(`/api/student/chats/${activeTeacher.id}`, { method: 'POST', body: JSON.stringify({ message_text: txt }) });
-        await loadChat(activeTeacher.id);
-        renderChat(main);
-      } catch (ex) { toast(ex.message, 'err'); }
-      finally { if (btn) btn.disabled = false; }
+        await api(`/api/student/chats/${sentTid}`, { method: 'POST', body: JSON.stringify({ message_text: txt }) });
+        if (state.activeView === 'chat' && state.activeTeacherId === sentTid) {
+          const isCurrent = await loadChat(sentTid);
+          if (isCurrent && state.activeView === 'chat' && state.activeTeacherId === sentTid) {
+            renderChat(main);
+            const nextInp = document.getElementById('st-chat-inp');
+            if (nextInp && typeof nextInp.focus === 'function') nextInp.focus();
+          }
+        }
+      } catch (ex) {
+        if (!ex || ex.status !== 401) toast(ex.message, 'err');
+      } finally { if (btn) btn.disabled = false; }
     };
   }
 
@@ -624,9 +796,29 @@
             </div>`).join('')}
         </div>` : `<div class="surface surface-sand" style="text-align:center;color:var(--soil-soft);">No Mid-Day Meal photos shared in the last 7 days.</div>`}
       </div>`;
+    function replaceMdmWithFallback(img) {
+      if (!img || !img.parentNode) return;
+      const fb = document.createElement('div');
+      fb.className = 'mdm-img-fallback';
+      fb.textContent = 'Photo unavailable';
+      fb.style.cssText = 'width:100%;height:168px;display:flex;align-items:center;justify-content:center;background:var(--sand);color:var(--soil-soft);font-size:12.5px;';
+      img.parentNode.replaceChild(fb, img);
+    }
     main.querySelectorAll('[data-mdm-fn]').forEach(async (img) => {
-      try { img.src = await fetchBlobUrl(`/api/student/mdm-photos/file/${encodeURIComponent(img.dataset.mdmFn)}`); }
-      catch (_) {}
+      try {
+        const u = await fetchBlobUrl(`/api/student/mdm-photos/file/${encodeURIComponent(img.dataset.mdmFn)}`);
+        if (!document.contains(img)) {
+          try { URL.revokeObjectURL(u); } catch (_) {}
+          const idx = state.blobUrls.indexOf(u);
+          if (idx >= 0) state.blobUrls.splice(idx, 1);
+          return;
+        }
+        img.addEventListener('error', () => replaceMdmWithFallback(img), { once: true });
+        img.src = u;
+      } catch (ex) {
+        if (ex && ex.status === 401) return;
+        if (document.contains(img)) replaceMdmWithFallback(img);
+      }
     });
   }
 
@@ -642,8 +834,8 @@
         </div>
         <div class="surface surface-paper stack-sm">
           <h1 style="font-size:20px;font-weight:600;color:var(--soil);">My Attendance Log</h1>
-          <div class="table-wrap"><table class="data-table"><thead><tr><th>Date</th><th>Status</th></tr></thead><tbody>
-            ${(a.records || []).length ? a.records.map((r) => `<tr><td class="mono">${esc(r.date)}</td><td><span class="chip ${r.status === 'P' ? 'chip--chartreuse' : r.status === 'L' ? 'chip--terracotta' : 'chip--oxblood'}">${r.status === 'P' ? 'Present' : r.status === 'L' ? 'Late' : 'Absent'}</span></td></tr>`).join('') : '<tr><td colspan="2">No attendance marked yet.</td></tr>'}
+          <div class="table-wrap"><table class="data-table"><thead><tr><th scope="col">Date</th><th scope="col">Status</th></tr></thead><tbody>
+            ${(a.records || []).length ? a.records.map((r) => `<tr><th scope="row" class="mono">${esc(r.date)}</th><td><span class="chip ${r.status === 'P' ? 'chip--chartreuse' : r.status === 'L' ? 'chip--terracotta' : 'chip--oxblood'}">${r.status === 'P' ? 'Present' : r.status === 'L' ? 'Late' : 'Absent'}</span></td></tr>`).join('') : '<tr><td colspan="2">No attendance marked yet.</td></tr>'}
           </tbody></table></div>
         </div>
       </div>`;
@@ -657,11 +849,11 @@
         <h1 style="font-size:22px;font-weight:600;color:var(--paper);">Class Timetable · ${esc(state.student.class_name)}-${esc(state.student.section)}</h1>
         <div class="table-wrap">
           <table class="data-table">
-            <thead><tr><th>Day</th>${[1,2,3,4,5,6,7,8].map((p) => `<th>P${p}</th>`).join('')}</tr></thead>
+            <thead><tr><th scope="col">Day</th>${[1,2,3,4,5,6,7,8].map((p) => `<th scope="col">P${p}</th>`).join('')}</tr></thead>
             <tbody>
               ${DAYS_GRID.map((d) => {
                 const maxP = d === 'Sat' ? 4 : 8;
-                return `<tr><td><strong>${d}</strong></td>${[1,2,3,4,5,6,7,8].map((p) => {
+                return `<tr><th scope="row"><strong>${d}</strong></th>${[1,2,3,4,5,6,7,8].map((p) => {
                   if (p > maxP) return '<td style="opacity:0.35;">—</td>';
                   const cell = map[`${d}-${p}`];
                   const arch = cell && Number(cell.teacher_active) === 0;
@@ -700,7 +892,7 @@
         return `
           <article class="lecture-card">
             <button type="button" class="lecture-thumb-btn" data-lwatch="${l.id}" aria-label="Watch ${esc(l.title)}">
-              <img class="lecture-thumb" src="${esc(l.thumbnail_url)}" alt="${esc(l.title)}" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';" />
+              <img class="lecture-thumb" src="${esc(l.thumbnail_url)}" alt="${esc(l.title)}" loading="lazy" />
               <div class="lecture-thumb-fallback" style="display:none;">Video Lecture</div>
               <span class="lecture-status-pill lecture-status-pill--${esc(st)}">${esc(lectureStatusLabel(st))}</span>
               <span class="lecture-play-badge">${PLAY_SVG}</span>
@@ -754,13 +946,13 @@
             <button type="button" id="sl-refresh" class="btn btn--sm btn--chartreuse">Refresh</button>
           </div>
           <div class="row-wrap">
-            <select id="sl-status" class="select" style="max-width:160px;">
+            <select id="sl-status" class="select" style="max-width:160px;" aria-label="Filter lectures by status">
               <option value="all" ${state.lectureStatus === 'all' ? 'selected' : ''}>All Status</option>
               <option value="live" ${state.lectureStatus === 'live' ? 'selected' : ''}>Live Now</option>
               <option value="upcoming" ${state.lectureStatus === 'upcoming' ? 'selected' : ''}>Upcoming</option>
               <option value="recorded" ${state.lectureStatus === 'recorded' ? 'selected' : ''}>Recorded</option>
             </select>
-            <input id="sl-search" class="input" style="max-width:260px;" value="${esc(state.lectureQuery)}" placeholder="Search lectures…" />
+            <input id="sl-search" class="input" style="max-width:260px;" value="${esc(state.lectureQuery)}" placeholder="Search lectures…" aria-label="Search lectures" />
           </div>
           <div class="pill-strip">
             ${subjects.map((sub) => `<button type="button" class="filter-pill ${state.lectureSub === sub ? 'is-active' : ''}" data-slsub="${esc(sub)}">${esc(sub)}</button>`).join('')}
@@ -769,8 +961,16 @@
         </div>
       </div>`;
 
-    const bindWatch = () => {
-      main.querySelectorAll('[data-lwatch]').forEach((el) => {
+    const bindThumbErrors = (root) => {
+      (root || main).querySelectorAll('img.lecture-thumb').forEach((img) => {
+        img.addEventListener('error', () => {
+          img.style.display = 'none';
+          if (img.nextElementSibling) img.nextElementSibling.style.display = 'flex';
+        }, { once: true });
+      });
+    };
+    const bindWatch = (root) => {
+      (root || main).querySelectorAll('[data-lwatch]').forEach((el) => {
         el.onclick = () => {
           const lec = state.lectures.find((x) => Number(x.id) === Number(el.dataset.lwatch));
           if (!lec) return;
@@ -781,17 +981,26 @@
         };
       });
     };
-    bindWatch();
+    bindWatch(main);
+    bindThumbErrors(main);
     const closeBtn = document.getElementById('slp-close');
     if (closeBtn) closeBtn.onclick = () => { if (window.WBYTPlayer) window.WBYTPlayer.destroy(); state.activeLecture = null; renderLectures(main); };
     const goDoubt = async () => {
       if (window.WBYTPlayer) window.WBYTPlayer.destroy();
       state.activeLecture = null;
+      const seq = ++state.navReqSeq;
       state.activeView = 'chat';
-      try { state.teachers = (await api('/api/student/teachers')).teachers || []; } catch (_) {}
+      try {
+        const res = await api('/api/student/teachers');
+        if (seq !== state.navReqSeq) return;
+        state.teachers = res.teachers || [];
+      } catch (ex) {
+        if (seq !== state.navReqSeq) return;
+        if (!ex || ex.status !== 401) toast(ex.message || 'Could not load teachers.', 'err');
+      }
       if (!state.activeTeacherId && state.teachers.length) state.activeTeacherId = state.teachers[0].id;
       if (state.activeTeacherId) await loadChat(state.activeTeacherId);
-      render();
+      if (seq === state.navReqSeq && state.token && state.student) render();
     };
     const doubtBtn = document.getElementById('slp-doubt');
     if (doubtBtn) doubtBtn.onclick = goDoubt;
@@ -799,24 +1008,39 @@
     if (active && mountEl && window.WBYTPlayer) {
       window.WBYTPlayer.mount(mountEl, { videoId: active.youtube_id, title: active.title, onDoubt: goDoubt });
     }
+    const refreshGridOnly = () => {
+      const grid = document.getElementById('sl-grid');
+      if (grid) { grid.innerHTML = buildGrid(); bindWatch(grid); bindThumbErrors(grid); }
+    };
     document.getElementById('sl-refresh').onclick = async () => {
-      try { state.lectures = (await api('/api/student/lectures')).lectures || []; } catch (ex) { toast(ex.message, 'err'); }
-      renderLectures(main);
+      try {
+        state.lectures = (await api('/api/student/lectures')).lectures || [];
+        const stillExists = state.activeLecture && state.lectures.find((x) => Number(x.id) === Number(state.activeLecture.id));
+        if (stillExists) {
+          refreshGridOnly();
+        } else {
+          state.activeLecture = null;
+          renderLectures(main);
+        }
+      } catch (ex) {
+        if (!ex || ex.status !== 401) toast(ex.message, 'err');
+      }
     };
     document.getElementById('sl-status').onchange = (e) => {
       state.lectureStatus = e.target.value;
-      document.getElementById('sl-grid').innerHTML = buildGrid();
-      bindWatch();
+      refreshGridOnly();
     };
     document.getElementById('sl-search').oninput = (e) => {
       state.lectureQuery = e.target.value;
-      document.getElementById('sl-grid').innerHTML = buildGrid();
-      bindWatch();
+      refreshGridOnly();
     };
     main.querySelectorAll('[data-slsub]').forEach((b) => {
       b.onclick = () => {
         state.lectureSub = b.dataset.slsub;
-        renderLectures(main);
+        main.querySelectorAll('[data-slsub]').forEach((pill) => {
+          pill.classList.toggle('is-active', pill.dataset.slsub === state.lectureSub);
+        });
+        refreshGridOnly();
       };
     });
   }
@@ -827,29 +1051,53 @@
         <div class="surface surface-moss stack-sm">
           <h1 style="font-size:22px;font-weight:600;color:var(--paper);">School Notices &amp; Circulars</h1>
           <p style="font-size:12.5px;color:var(--bone-soft);">Click any notice or <strong>View</strong> to read it right here — download is optional.</p>
-          <div class="table-wrap"><table class="data-table"><thead><tr><th>Notice</th><th>Size</th><th>Date</th><th>Action</th></tr></thead><tbody>
-            ${state.notices.length ? state.notices.map((n) => `<tr class="pdf-row-btn" data-nview="${esc(n.filename)}" data-ntitle="${esc(n.title || n.filename)}"><td><strong>${esc(n.title || n.filename)}</strong><div class="mono" style="font-size:10.5px;opacity:0.65;">${esc(n.filename)}</div></td><td>${esc(n.size_kb)} KB</td><td class="mono">${esc(n.modified || '')}</td><td><div class="row-wrap" style="flex-wrap:nowrap;"><button type="button" class="btn btn--sm btn--chartreuse" data-nview="${esc(n.filename)}" data-ntitle="${esc(n.title || n.filename)}">View</button><button type="button" class="btn btn--sm btn--outline" data-ndl="${esc(n.filename)}">Download</button></div></td></tr>`).join('') : '<tr><td colspan="4">No school notices published yet.</td></tr>'}
+          <div class="table-wrap"><table class="data-table"><thead><tr><th scope="col">Notice</th><th scope="col">Size</th><th scope="col">Date</th><th scope="col">Action</th></tr></thead><tbody>
+            ${state.notices.length ? state.notices.map((n) => `<tr class="pdf-row-btn" data-nview="${esc(n.filename)}" data-ntitle="${esc(n.title || n.filename)}"><th scope="row"><strong>${esc(n.title || n.filename)}</strong><div class="mono" style="font-size:10.5px;opacity:0.65;">${esc(n.filename)}</div></th><td>${esc(n.size_kb)} KB</td><td class="mono">${esc(n.modified || '')}</td><td><div class="row-wrap" style="flex-wrap:nowrap;"><button type="button" class="btn btn--sm btn--chartreuse" data-nview="${esc(n.filename)}" data-ntitle="${esc(n.title || n.filename)}">View</button><button type="button" class="btn btn--sm btn--outline" data-ndl="${esc(n.filename)}">Download</button></div></td></tr>`).join('') : '<tr><td colspan="4">No school notices published yet.</td></tr>'}
           </tbody></table></div>
         </div>
         <div id="st-notice-viewer"></div>
       </div>`;
     const slot = document.getElementById('st-notice-viewer');
     let activeBlob = null;
+    let activeTabBlob = null;
+    let activeTabOpened = false;
+    function cleanupViewerBlobs() {
+      if (activeBlob) {
+        try { URL.revokeObjectURL(activeBlob); } catch (_) {}
+        const idx = state.blobUrls.indexOf(activeBlob);
+        if (idx >= 0) state.blobUrls.splice(idx, 1);
+        activeBlob = null;
+      }
+      if (activeTabBlob && !activeTabOpened) {
+        try { URL.revokeObjectURL(activeTabBlob); } catch (_) {}
+      }
+      activeTabBlob = null;
+      activeTabOpened = false;
+    }
     async function openNoticeInline(filename, title) {
       if (!slot || !filename) return;
       slot.innerHTML = `<div class="pdf-viewer-card"><div style="font-size:13px;color:var(--bone-soft);">Loading ${esc(title || filename)}…</div></div>`;
       if (window.WBLoader) window.WBLoader.show('Loading notice…');
       try {
-        const resp = await fetch(`${BRIDGE_URL}/api/student/notices/download/${encodeURIComponent(filename)}`, {
+        const resp = await fetchWithTimeout(`${BRIDGE_URL}/api/student/notices/download/${encodeURIComponent(filename)}`, {
           headers: { Authorization: `Bearer ${state.token}` },
           cache: 'no-store',
-        });
-        if (!resp.ok) throw new Error(`Could not load notice (${resp.status}).`);
-        if (activeBlob) { try { URL.revokeObjectURL(activeBlob); } catch (_) {} activeBlob = null; }
+        }, 30000);
+        if (resp.status === 401 && state.token) throw handleAuthExpired();
+        if (!resp.ok) {
+          const err = new Error(`Could not load notice (${resp.status}).`);
+          err.status = resp.status;
+          throw err;
+        }
+        cleanupViewerBlobs();
         const blob = new Blob([await resp.arrayBuffer()], { type: 'application/pdf' });
         const url = URL.createObjectURL(blob);
+        const tabUrl = URL.createObjectURL(blob);
         activeBlob = url;
+        activeTabBlob = tabUrl;
+        activeTabOpened = false;
         state.blobUrls.push(url);
+        const isWebView = !!window.WBAndroid;
         slot.innerHTML = `
           <div class="pdf-viewer-card">
             <div class="row-between" style="flex-wrap:wrap;gap:8px;">
@@ -858,23 +1106,30 @@
                 <div class="mono" style="font-size:11px;color:var(--bone-soft);">${esc(filename)}</div>
               </div>
               <div class="row-wrap">
-                <a class="btn btn--sm btn--outline" href="${url}" target="_blank" rel="noopener">Open in tab</a>
+                ${isWebView
+                  ? '<button type="button" class="btn btn--sm btn--outline" id="snv-open-wv">Open in tab</button>'
+                  : `<a class="btn btn--sm btn--outline" id="snv-open" href="${tabUrl}" target="_blank" rel="noopener noreferrer">Open in tab</a>`}
                 <button type="button" class="btn btn--sm btn--chartreuse" id="snv-dl">Download</button>
                 <button type="button" class="btn btn--sm btn--outline" id="snv-close">Close</button>
               </div>
             </div>
             <iframe class="pdf-viewer-frame" src="${url}#toolbar=1&navpanes=0" title="${esc(title || filename)}"></iframe>
           </div>`;
+        const openLink = document.getElementById('snv-open');
+        if (openLink) openLink.onclick = () => { activeTabOpened = true; };
+        const openWv = document.getElementById('snv-open-wv');
+        if (openWv) openWv.onclick = () => toast('Tap Download to open this PDF in your viewer app.');
         document.getElementById('snv-dl').onclick = async () => {
           try { await downloadBlobFile(`/api/student/notices/download/${encodeURIComponent(filename)}`, filename); }
-          catch (ex) { toast(ex.message, 'err'); }
+          catch (ex) { if (!ex || ex.status !== 401) toast(ex.message, 'err'); }
         };
         document.getElementById('snv-close').onclick = () => {
           slot.innerHTML = '';
-          if (activeBlob) { try { URL.revokeObjectURL(activeBlob); } catch (_) {} activeBlob = null; }
+          cleanupViewerBlobs();
         };
         slot.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       } catch (ex) {
+        if (ex && ex.status === 401) return;
         slot.innerHTML = `<div class="notice-box">${esc(ex.message)}</div>`;
       } finally {
         if (window.WBLoader) window.WBLoader.hide();
@@ -898,8 +1153,10 @@
   }
 
   function openChangePasswordModal() {
+    if (activeChpwClose) activeChpwClose(false);
     const existing = document.getElementById('st-chpw-backdrop');
     if (existing) existing.remove();
+    const prevFocus = document.activeElement;
     const wrap = document.createElement('div');
     wrap.id = 'st-chpw-backdrop';
     wrap.className = 'theme-backdrop';
@@ -923,15 +1180,36 @@
           </div>
         </form>
       </div>`;
-    const close = () => {
+    const dialog = wrap.querySelector('.theme-dialog');
+    const close = (restoreFocus = true) => {
       document.removeEventListener('keydown', onKey);
       wrap.remove();
+      activeChpwClose = null;
+      if (restoreFocus && prevFocus && document.contains(prevFocus) && typeof prevFocus.focus === 'function') {
+        try { prevFocus.focus(); } catch (_) {}
+      }
     };
-    const onKey = (ev) => { if (ev.key === 'Escape') close(); };
+    const onKey = (ev) => {
+      if (ev.key === 'Escape') { close(true); return; }
+      if (ev.key === 'Tab' && dialog) {
+        const list = Array.from(dialog.querySelectorAll(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )).filter((el) => el.offsetParent !== null);
+        if (!list.length) { ev.preventDefault(); return; }
+        const first = list[0];
+        const last = list[list.length - 1];
+        if (ev.shiftKey) {
+          if (document.activeElement === first || !dialog.contains(document.activeElement)) { ev.preventDefault(); last.focus(); }
+        } else if (document.activeElement === last || !dialog.contains(document.activeElement)) {
+          ev.preventDefault(); first.focus();
+        }
+      }
+    };
+    activeChpwClose = close;
     document.addEventListener('keydown', onKey);
-    wrap.addEventListener('click', (ev) => { if (ev.target === wrap) close(); });
-    wrap.querySelector('#st-chpw-close').onclick = close;
-    wrap.querySelector('#st-chpw-cancel').onclick = close;
+    wrap.addEventListener('click', (ev) => { if (ev.target === wrap) close(true); });
+    wrap.querySelector('#st-chpw-close').onclick = () => close(true);
+    wrap.querySelector('#st-chpw-cancel').onclick = () => close(true);
     wrap.querySelector('#st-chpw-form').onsubmit = async (ev) => {
       ev.preventDefault();
       const err = wrap.querySelector('#st-chpw-err');
@@ -954,8 +1232,12 @@
           writePersist('wbs_st_token', state.token);
         }
         toast('Password updated. Other active sessions signed out.', 'ok');
-        close();
+        close(true);
       } catch (ex) {
+        if (ex && ex.status === 401) {
+          close(false);
+          return;
+        }
         err.textContent = ex.message || 'Could not update password.';
         err.hidden = false;
       } finally {
@@ -963,17 +1245,26 @@
       }
     };
     document.body.appendChild(wrap);
+    const curInp = wrap.querySelector('#st-cp-cur');
+    if (curInp && typeof curInp.focus === 'function') curInp.focus();
   }
 
   async function boot() {
     pollServerWake();
     if (state.token) {
       try {
-        const me = await api('/api/student/auth/me');
+        const me = await api('/api/student/auth/me', { timeoutMs: 65000 });
         state.student = me.student; state.school = me.school; state.session = me.current_session || '';
+        state.bootError = '';
         await loadAllData();
-      } catch (_) {
-        clearStudentSessionState();
+      } catch (ex) {
+        if (ex && ex.status === 401) {
+          clearStudentSessionState();
+        } else {
+          // Transient 502/503/network/timeout: keep saved wbs_st_token & let user retry!
+          state.student = null;
+          state.bootError = (ex && ex.message) || 'School server is temporarily unreachable. Please retry.';
+        }
       }
     }
     render();
