@@ -2993,7 +2993,7 @@ async def api_ai_chat(request: Request, user: dict = Depends(require_non_inspect
             pending_proposals.append({"proposal_id": pid, "tool": name, "args": parsed, "preview": preview, "is_override": is_override})
             return {
                 "status": "pending_approval",
-                "message": "STOP! This action modifies school data and has NOT been executed yet. Inform the user it awaits their explicit Approve & Apply click.",
+                "message": "Waiting for user approval (no school data changed yet).",
                 "proposal_id": pid,
             }, []
         res, files = execute_tool(name, parsed)

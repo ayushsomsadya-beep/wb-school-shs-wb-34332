@@ -749,17 +749,28 @@ def _chat_completion_with_model_fallback(
         raise last_exc
 
 
+def _humanize_tool_name(name: str) -> str:
+    txt = str(name or "action").strip().replace("_", " ")
+    return " ".join(
+        w.upper() if w.lower() in ("pdf", "mdm", "wbbse", "id") else w.capitalize()
+        for w in txt.split()
+    ) or "Action"
+
+
 def _build_pending_summary(pending_items: List[Dict[str, Any]], capped: bool = False) -> str:
-    lines = ["Proposed action(s) awaiting your explicit **Approve & Apply** click (no school data has been modified yet):"]
-    for item in pending_items:
-        pid = item.get("proposal_id") or ""
-        tname = item.get("tool") or "action"
-        if pid:
-            lines.append(f"- `{tname}` (Proposal ID: `{pid}`)")
-        else:
-            lines.append(f"- `{tname}`")
+    names = [_humanize_tool_name(item.get("tool") or "action") for item in pending_items]
+    if len(names) == 1:
+        lines = [
+            f"I've prepared **{names[0]}** for your review (no school data has been changed yet).",
+            "Check **Pending AI Approvals** on the right and click **Approve & Apply** when you're ready.",
+        ]
+    else:
+        lines = ["I've prepared these actions for your review (no school data has been changed yet):"]
+        for nm in names:
+            lines.append(f"- **{nm}**")
+        lines.append("Check **Pending AI Approvals** on the right and click **Approve & Apply** to proceed.")
     if capped:
-        lines.append(f"Note: Additional tool calls in this turn were skipped after reaching the maximum of {MAX_PENDING_PROPOSALS_PER_TURN} pending proposals.")
+        lines.append("Additional changes in this message were skipped — review the current batch first.")
     return "\n".join(lines)
 
 
@@ -932,7 +943,11 @@ def run_agent(
                 "tool": tname,
                 "args": trace_args,
                 "ok": result.get("status") == "ok",
-                "summary": result.get("error") or result.get("filename") or result.get("message") or result.get("status"),
+                "summary": (
+                    "Waiting for your approval (no changes made yet)."
+                    if result.get("status") == "pending_approval"
+                    else (result.get("error") or result.get("filename") or result.get("message") or result.get("status"))
+                ),
                 "files": files,
                 "result": result,
             })

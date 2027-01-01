@@ -247,9 +247,23 @@
     return `<div class="stack-sm">${parts.join('') || '<div style="font-size:13px;color:var(--soil-soft);">Completed</div>'}</div>`;
   }
 
+  function renderChatMarkdown(text) {
+    // XSS-safe: escape HTML FIRST, then convert **bold** to <strong> and strip raw `backticks`.
+    const safe = esc(text == null ? '' : String(text));
+    return safe
+      .replace(/\*\*([^*\n]+?)\*\*/g, '<strong>$1</strong>')
+      .replace(/`([^`\n]+?)`/g, '$1');
+  }
+
   function summarizeToolResult(tool, res) {
     if (!res || typeof res !== 'object') return `Applied ${humanLabel(tool)}.`;
-    if (res.error) return `Could not complete ${humanLabel(tool)}: ${res.error}`;
+    if (res.error) {
+      let msg = `Could not complete **${humanLabel(tool)}**: ${res.error}`;
+      if (Array.isArray(res.diagnostics) && res.diagnostics.length) {
+        msg += '\n' + res.diagnostics.map((d) => `- ${d}`).join('\n');
+      }
+      return msg;
+    }
     if (res.filename) return `Generated ${res.filename} and saved it to PDF Archive.`;
     if (res.substitution_slip_pdf) return `Marked absent and saved ${res.substitution_slip_pdf}.`;
     const bits = [];
@@ -473,13 +487,16 @@
     if (options.body && !(options.body instanceof FormData) && !headers['Content-Type']) {
       headers['Content-Type'] = 'application/json';
     }
-    const isQuiet = path.startsWith('/api/bridge/status') || path.startsWith('/api/health');
+    const isQuiet = path.startsWith('/api/bridge/status') || path.startsWith('/api/health') || path === '/api/ai/chat' || !!options.quietLoader;
     const isHeavy = /\/(bulk-import|sessions\/complete|ai\/chat|tools\/call|setup\/complete)/.test(path);
     const timeoutMs = options.timeoutMs || (isHeavy ? 90000 : 45000);
     if (!isQuiet && window.WBLoader) window.WBLoader.show('Loading…');
+    const fetchOpts = Object.assign({ cache: 'no-store' }, options, { headers });
+    delete fetchOpts.quietLoader;
+    delete fetchOpts.timeoutMs;
     let resp;
     try {
-      resp = await fetchWithTimeout(`${BRIDGE_URL}${path}`, Object.assign({ cache: 'no-store' }, options, { headers }), timeoutMs);
+      resp = await fetchWithTimeout(`${BRIDGE_URL}${path}`, fetchOpts, timeoutMs);
     } catch (netErr) {
       if (netErr && netErr.name === 'AbortError') {
         const te = new Error('Request timed out. The server may still be waking up — please retry.');
@@ -729,12 +746,13 @@
     render();
   }
 
-  async function loadWorkspaceData(force = true) {
+  async function loadWorkspaceData(force = true, quietLoader = false) {
     if (!state.token || !state.brain.colab_reachable) return;
     if (!force && state.lastLoadedAt && (Date.now() - state.lastLoadedAt) < 30000) return;
+    const qOpt = quietLoader ? { quietLoader: true } : undefined;
     try {
       if (isInspector()) {
-        const [insp, sessRes] = await Promise.all([api('/api/inspector/overview'), api('/api/sessions')]);
+        const [insp, sessRes] = await Promise.all([api('/api/inspector/overview', qOpt), api('/api/sessions', qOpt)]);
         state.inspectorData = insp;
         state.diaryEntries = insp.diary || [];
         state.mdmPhotos = insp.mdm_photos || [];
@@ -749,15 +767,15 @@
         return;
       }
       const [ov, pRes, tRes, cRes, sRes, pdfRes, dRes, lecRes, mRes] = await Promise.all([
-        api('/api/dashboard/overview'),
-        api('/api/posts'),
-        api('/api/teachers'),
-        api('/api/classes'),
-        api((isHead() && state.showArchivedStudents) ? '/api/students?include_archived=1' : '/api/students'),
-        api('/api/pdfs'),
-        api('/api/diary'),
-        api('/api/lectures'),
-        api('/api/mdm/photos'),
+        api('/api/dashboard/overview', qOpt),
+        api('/api/posts', qOpt),
+        api('/api/teachers', qOpt),
+        api('/api/classes', qOpt),
+        api((isHead() && state.showArchivedStudents) ? '/api/students?include_archived=1' : '/api/students', qOpt),
+        api('/api/pdfs', qOpt),
+        api('/api/diary', qOpt),
+        api('/api/lectures', qOpt),
+        api('/api/mdm/photos', qOpt),
       ]);
       state.stats = ov.stats || state.stats;
       state.school = ov.school || state.school;
@@ -772,19 +790,19 @@
       state.mdmPhotos = mRes.photos || [];
       if (!state.routineClassId && state.classes.length) state.routineClassId = state.classes[0].id;
       if (isHead()) {
-        const [aRes, sessRes, chRes] = await Promise.all([api('/api/audit-logs?limit=200'), api('/api/sessions'), api('/api/teacher/chats/threads')]);
+        const [aRes, sessRes, chRes] = await Promise.all([api('/api/audit-logs?limit=200', qOpt), api('/api/sessions', qOpt), api('/api/teacher/chats/threads', qOpt)]);
         state.auditLogs = aRes.logs || [];
         state.sessionsMeta = sessRes.sessions || [];
         state.pendingPromotionCount = Number(sessRes.pending_promotion_count || 0);
         state.chatThreads = chRes.threads || [];
       } else {
         try {
-          const chRes = await api('/api/teacher/chats/threads');
+          const chRes = await api('/api/teacher/chats/threads', qOpt);
           state.chatThreads = chRes.threads || [];
         } catch (_) { state.chatThreads = []; }
       }
       if (isSuperAdmin()) {
-        const uRes = await api('/api/users');
+        const uRes = await api('/api/users', qOpt);
         state.users = uRes.users || [];
       }
       state.lastLoadedAt = Date.now();
@@ -1458,7 +1476,7 @@
             </div>
           </div>
           <div id="chat-log" class="chat-log">
-            ${state.chatMessages.length === 0 ? '<div class="msg msg--sys">Ask read questions freely. Proposed database changes appear on the right for approval.</div>' : state.chatMessages.map((m) => `<div class="msg ${m.role === 'user' ? 'msg--user' : 'msg--bot'}">${esc(m.content)}</div>`).join('')}
+            ${state.chatMessages.length === 0 ? '<div class="msg msg--sys">Ask read questions freely. Proposed database changes appear on the right for approval.</div>' : state.chatMessages.map((m) => `<div class="msg ${m.role === 'user' ? 'msg--user' : 'msg--bot'}">${m.role === 'user' ? esc(m.content) : renderChatMarkdown(m.content)}</div>`).join('')}
           </div>
           <form id="chat-form" class="row-wrap" style="flex-wrap:nowrap;">
             <input id="chat-input" class="input" placeholder="Ask a question or request a report" required />
@@ -1517,6 +1535,7 @@
           state.chatMessages.push({ role: 'assistant', content: summarizeToolResult(res.tool, res.result) });
           (res.generated_files || []).forEach((fn) => { const base = fn.split(/[\\/]/).pop(); if (base && !state.sessionPdfs.includes(base)) state.sessionPdfs.unshift(base); });
           const ok = !(res.result && (res.result.status === 'error' || res.result.status === 'infeasible'));
+          state.toolTrace = state.toolTrace.map((t) => (t.tool === res.tool && /waiting for your approval/i.test(String(t.summary || ''))) ? { ...t, ok, summary: ok ? 'Approved & applied.' : (res.result.error || 'Could not apply.') } : t);
           toast(ok ? `Applied ${humanLabel(res.tool)}.` : `${humanLabel(res.tool)} failed: ${res.result.error || 'see chat'}`, ok ? 'ok' : 'err');
           await loadWorkspaceData(); renderAssistant(main);
         } catch (e) {
@@ -1532,7 +1551,11 @@
       b.onclick = () => withBusy(b, async () => {
         try {
           await api(`/api/ai/cancel/${encodeURIComponent(b.dataset.cancel)}`, { method: 'POST' });
+          const cancelled = state.pendingApprovals.find((x) => x.proposal_id === b.dataset.cancel);
           state.pendingApprovals = state.pendingApprovals.filter((x) => x.proposal_id !== b.dataset.cancel);
+          if (cancelled) {
+            state.toolTrace = state.toolTrace.map((t) => (t.tool === cancelled.tool && /waiting for your approval/i.test(String(t.summary || ''))) ? { ...t, summary: 'Cancelled by user.' } : t);
+          }
           toast('Cancelled proposed AI change.', 'ok'); renderAssistant(main);
         } catch (e) { toast(e.message, 'err'); }
       });
@@ -1548,9 +1571,12 @@
       renderAssistant(main);
       const logNow = document.getElementById('chat-log');
       if (logNow) {
+        const hexSvg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 21 7 21 17 12 22 3 17 3 7"/><circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none"/></svg>';
         const wait = document.createElement('div');
-        wait.className = 'msg msg--sys';
-        wait.textContent = 'Thinking… checking school tools';
+        wait.className = 'msg msg--bot msg--thinking';
+        wait.setAttribute('role', 'status');
+        wait.setAttribute('aria-label', 'AI is thinking');
+        wait.innerHTML = `<span class="ai-hex-loader" aria-hidden="true"><span class="ai-hex ai-hex--1">${hexSvg}</span><span class="ai-hex ai-hex--2">${hexSvg}</span><span class="ai-hex ai-hex--3">${hexSvg}</span></span>`;
         logNow.appendChild(wait);
         logNow.scrollTop = logNow.scrollHeight;
       }
@@ -1558,12 +1584,12 @@
       const liveSendBtn = document.getElementById('chat-send-btn');
       await withBusy(liveSendBtn, async () => {
         try {
-          const res = await api('/api/ai/chat', { method: 'POST', body: JSON.stringify({ message: text, history: priorHistory }) });
+          const res = await api('/api/ai/chat', { method: 'POST', quietLoader: true, body: JSON.stringify({ message: text, history: priorHistory }) });
           state.chatMessages.push({ role: 'assistant', content: res.reply });
           state.toolTrace = res.tool_trace || [];
           (res.pending_approvals || []).forEach((p) => state.pendingApprovals.unshift(p));
           (res.generated_files || []).forEach((fn) => { const base = fn.split(/[\\/]/).pop(); if (base && !state.sessionPdfs.includes(base)) state.sessionPdfs.unshift(base); });
-          await loadWorkspaceData();
+          await loadWorkspaceData(true, true);
         } catch (err) { state.chatMessages.push({ role: 'assistant', content: `Error: ${err.message}` }); }
         renderAssistant(main);
       });

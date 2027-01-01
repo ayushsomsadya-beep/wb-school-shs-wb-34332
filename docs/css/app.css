@@ -659,7 +659,45 @@ table.data-table tbody tr:last-child th { border-bottom: none; }
 }
 .msg--user { align-self: flex-end; background: var(--paper); color: var(--soil); }
 .msg--bot  { align-self: flex-start; background: var(--moss); color: var(--bone); border: 1px solid var(--hairline); }
+.msg--bot strong { font-weight: 700; color: var(--paper); }
 .msg--sys  { align-self: center; background: var(--sub-footer); color: var(--bone-soft); font-size: 12.5px; border: 1px solid var(--hairline); }
+
+/* Inline 3-hexagon AI thinking indicator (auto-matches active theme; chat only!) */
+.msg--thinking {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px 18px;
+  min-width: 72px;
+}
+.ai-hex-loader {
+  position: relative;
+  width: 44px;
+  height: 36px;
+  display: inline-block;
+  color: var(--chartreuse);
+}
+.ai-hex {
+  position: absolute;
+  width: 18px;
+  height: 18px;
+  transform-origin: center;
+  animation: ai-hex-spin 1.8s linear infinite, ai-hex-pulse 1.2s ease-in-out infinite;
+}
+.ai-hex--1 { top: 0; left: 2px; animation-delay: 0s, 0s; }
+.ai-hex--2 { top: 0; right: 2px; animation-delay: -0.6s, 0.2s; color: var(--bone); }
+.ai-hex--3 { bottom: 0; left: 13px; animation-delay: -1.2s, 0.4s; }
+@keyframes ai-hex-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+@keyframes ai-hex-pulse {
+  0%, 100% { opacity: 0.42; }
+  50% { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ai-hex { animation: none; opacity: 0.85; }
+}
 
 .trace-item {
   border-bottom: 1px solid var(--soil-stroke);
