@@ -276,7 +276,11 @@
     if (typeof res.saved_count === 'number') bits.push(`${res.saved_count} saved`);
     if (res.new_status) bits.push(`status ${res.new_status}`);
     if (typeof res.total_rice_kg_used === 'number') bits.push(`${res.total_rice_kg_used} kg rice`);
-    return `Applied ${humanLabel(tool)}${bits.length ? ' — ' + bits.join(', ') : ''}.`;
+    let outMsg = `Applied **${humanLabel(tool)}**${bits.length ? ' — ' + bits.join(', ') : ''}.`;
+    if (Array.isArray(res.warnings) && res.warnings.length) {
+      outMsg += '\n' + res.warnings.map((w) => `- ${w}`).join('\n');
+    }
+    return outMsg;
   }
 
   function splitCta(label, variant = 'chartreuse', attrs = '') {

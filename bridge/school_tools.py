@@ -700,10 +700,20 @@ def generate_master_routine(
     total_demand = 0
 
     for cid, cinfo in resolved_classes.items():
+        # Skip any subject that has no active teacher assigned (reported clearly in warnings)
+        kept_subjects: Dict[str, int] = {}
+        for subj, cnt in cinfo["subjects"].items():
+            skey = subj.lower()
+            if not teachers_by_subject.get(skey):
+                missing_subjects.setdefault(subj, []).append(cinfo["label"])
+                continue
+            kept_subjects[subj] = cnt
+        cinfo["subjects"] = kept_subjects
+
         c_total = sum(cinfo["subjects"].values())
         total_demand += c_total
         if c_total <= 0:
-            issues.append(f"Class {cinfo['label']} has 0 scheduled periods requested.")
+            issues.append(f"Class {cinfo['label']} has 0 schedulable periods left after skipping unassigned subjects.")
         if c_total > total_slots_per_class:
             issues.append(
                 f"Class {cinfo['label']} requires {c_total} periods/week, "
@@ -713,12 +723,11 @@ def generate_master_routine(
             skey = subj.lower()
             subject_demand[skey] = subject_demand.get(skey, 0) + cnt
             subject_display.setdefault(skey, subj)
-            if not teachers_by_subject.get(skey):
-                missing_subjects.setdefault(subject_display[skey], []).append(cinfo["label"])
 
-    if missing_subjects:
-        for subj, clist in missing_subjects.items():
-            issues.append(f"No active teacher is assigned to teach '{subj}' (needed by {', '.join(clist)}).")
+    skipped_warnings = [
+        f"Skipped '{subj}' (no active teacher assigned) for {', '.join(clist)}."
+        for subj, clist in missing_subjects.items()
+    ]
 
     total_capacity = sum(t["max_periods"] for t in teachers.values())
     if total_demand > total_capacity:
@@ -954,6 +963,8 @@ def generate_master_routine(
         "verified_class_clashes": class_clashes,
         "periods_per_class": class_counts,
         "teacher_workload": workload_summary,
+        "skipped_subjects": [{"subject": subj, "classes": clist} for subj, clist in missing_subjects.items()],
+        "warnings": skipped_warnings,
     }
 
 def get_routine(filter_type: str = "class", filter_value: str = "") -> dict:
